@@ -1,0 +1,17 @@
+# Build output
+build/
+.cache/
+
+# Temp build/test logs
+*.txt
+!README.md
+
+# IDE
+.vs/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

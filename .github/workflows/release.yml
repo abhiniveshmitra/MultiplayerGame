@@ -1,0 +1,71 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows-x64
+            cmake_flags: '-DCMAKE_BUILD_TYPE=Release'
+          - os: ubuntu-latest
+            name: Linux-x64
+            cmake_flags: '-DCMAKE_BUILD_TYPE=Release'
+          - os: macos-latest
+            name: macOS-arm64
+            cmake_flags: '-DCMAKE_BUILD_TYPE=Release'
+
+    runs-on: ${{ matrix.os }}
+    name: Build (${{ matrix.name }})
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build ${{ matrix.cmake_flags }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Tests
+        run: |
+          cd build
+          ctest --config Release --output-on-failure
+
+      - name: Package
+        run: |
+          cd build
+          cpack --config CPackConfig.cmake -C Release
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MazeGame-${{ matrix.name }}
+          path: build/MazeGame-*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true
