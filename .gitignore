@@ -2,9 +2,15 @@
 build/
 .cache/
 
-# Temp build/test logs
-*.txt
-!README.md
+# Temp build/test logs (but NOT CMakeLists.txt)
+*_log.txt
+*_output.txt
+*_result*.txt
+*_stdout.txt
+*_stderr.txt
+*_test.txt
+*_fix.txt
+*_server.txt
 
 # IDE
 .vs/
