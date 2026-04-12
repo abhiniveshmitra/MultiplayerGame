@@ -6,14 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ── Compiler flags ──────────────────────────────────────────────────────────
-# Use generator expressions so flags work with both single-config (Makefiles)
-# and multi-config (Visual Studio) generators.
+# Only apply optimization flags globally (safe for all targets).
+# Warning flags are applied per-target to avoid breaking FetchContent deps.
 if(MSVC)
-    add_compile_options(/W4 /permissive-)
-    add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/GL> $<$<CONFIG:Release>:/DNDEBUG>)
-    add_link_options($<$<CONFIG:Release>:/LTCG>)
+    add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/DNDEBUG>)
 else()
-    add_compile_options(-Wall -Wextra -Wpedantic)
     add_compile_options($<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-DNDEBUG>)
     add_link_options($<$<CONFIG:Release>:-flto>)
     add_compile_options($<$<CONFIG:Debug>:-fsanitize=address,undefined> $<$<CONFIG:Debug>:-fno-omit-frame-pointer>)
@@ -60,6 +57,15 @@ FetchContent_Declare(googletest
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
+# ── Helper: apply strict warning flags to our own targets only ─────────────
+function(maze_set_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
 # ── Core library (header-only lock-free structures) ────────────────────────
 add_library(maze_core INTERFACE)
 target_include_directories(maze_core INTERFACE ${CMAKE_SOURCE_DIR}/src)
@@ -80,6 +86,7 @@ if(WIN32)
     target_link_libraries(maze_server PRIVATE ws2_32 winmm)
 endif()
 target_compile_definitions(maze_server PRIVATE _CRT_SECURE_NO_WARNINGS)
+maze_set_warnings(maze_server)
 
 # ── Client ─────────────────────────────────────────────────────────────────
 add_executable(maze_client
@@ -98,6 +105,7 @@ if(WIN32)
     target_link_libraries(maze_client PRIVATE ws2_32 winmm)
 endif()
 target_compile_definitions(maze_client PRIVATE _CRT_SECURE_NO_WARNINGS)
+maze_set_warnings(maze_client)
 
 # ── Tests ──────────────────────────────────────────────────────────────────
 enable_testing()
@@ -110,6 +118,7 @@ add_executable(maze_tests
 )
 target_link_libraries(maze_tests PRIVATE maze_core GTest::gtest_main)
 target_include_directories(maze_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+maze_set_warnings(maze_tests)
 
 include(GoogleTest)
 gtest_discover_tests(maze_tests)
@@ -118,6 +127,7 @@ gtest_discover_tests(maze_tests)
 add_executable(latency_bench bench/latency_bench.cpp)
 target_link_libraries(latency_bench PRIVATE maze_core)
 target_include_directories(latency_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+maze_set_warnings(latency_bench)
 
 # ── CPack for downloadable release ─────────────────────────────────────────
 set(CPACK_PACKAGE_NAME "MazeGame")
@@ -135,3 +145,4 @@ install(TARGETS maze_server maze_client RUNTIME DESTINATION bin)
 install(FILES README.md DESTINATION .)
 
 include(CPack)
+
