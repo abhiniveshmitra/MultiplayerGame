@@ -58,7 +58,9 @@ public:
             while (seq0 & 1) {
                 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
                     _mm_pause();  // x86 PAUSE instruction — reduces pipeline flush cost
-                #elif defined(__aarch64__) || defined(_M_ARM64)
+                #elif defined(__aarch64__)
+                    asm volatile("yield");
+                #elif defined(_M_ARM64)
                     __yield();
                 #endif
                 seq0 = seq_.load(std::memory_order_acquire);

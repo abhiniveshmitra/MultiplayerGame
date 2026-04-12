@@ -106,7 +106,9 @@ void GameServer::game_loop() {
             while (std::chrono::steady_clock::now() < next_tick) {
                 #if defined(__x86_64__) || defined(_M_X64)
                     _mm_pause();
-                #elif defined(__aarch64__) || defined(_M_ARM64)
+                #elif defined(__aarch64__)
+                    asm volatile("yield");
+                #elif defined(_M_ARM64)
                     __yield();
                 #endif
             }
