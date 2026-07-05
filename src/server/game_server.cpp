@@ -173,7 +173,7 @@ void GameServer::process_join(const net::NetCommand& cmd) {
     p.last_seq = 0;
 
     // Copy username
-    std::string name = cmd.join.get_name();
+    std::string name = cmd.join().get_name();
     std::size_t name_len = std::min(name.size(), sizeof(p.name) - 1);
     std::memcpy(p.name, name.c_str(), name_len);
     p.name[name_len] = '\0';
@@ -221,14 +221,14 @@ void GameServer::process_move(const net::NetCommand& cmd) {
     PlayerSlot& p = players_[slot];
 
     // Reject out-of-order moves (anti-cheat / ordering)
-    if (cmd.move.sequence <= p.last_seq && p.last_seq > 0) {
+    if (cmd.move().sequence <= p.last_seq && p.last_seq > 0) {
         return;  // Stale move — drop
     }
-    p.last_seq = cmd.move.sequence;
+    p.last_seq = cmd.move().sequence;
     p.last_activity_us = core::HighResClock::now_us();
 
     int nx = p.x, ny = p.y;
-    switch (cmd.move.direction) {
+    switch (cmd.move().direction) {
         case proto::Dir::Up:    ny--; break;
         case proto::Dir::Down:  ny++; break;
         case proto::Dir::Left:  nx--; break;

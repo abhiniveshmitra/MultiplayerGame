@@ -157,7 +157,7 @@ void NetServer::handle_receive(ENetEvent& event) {
             const auto* join = proto::parse_payload<proto::JoinMsg>(
                 event.packet->data, event.packet->dataLength);
             if (join) {
-                cmd.join = *join;
+                cmd.join() = *join;
             }
             break;
         }
@@ -165,7 +165,7 @@ void NetServer::handle_receive(ENetEvent& event) {
             const auto* move = proto::parse_payload<proto::MoveMsg>(
                 event.packet->data, event.packet->dataLength);
             if (move) {
-                cmd.move = *move;
+                cmd.move() = *move;
                 cmd.player_id = move->player_id;
             }
             break;
@@ -195,7 +195,7 @@ void NetServer::handle_disconnect(ENetEvent& event) {
     NetCommand cmd;
     cmd.type = proto::MsgType::Kick;
     cmd.peer_id = id;
-    cmd.join.set_name("disconnected");
+    cmd.join().set_name("disconnected");
     command_queue_.push(std::move(cmd));
 
     std::cout << "[NET] Peer disconnected: " << id

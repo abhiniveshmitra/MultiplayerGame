@@ -12,6 +12,7 @@
 #include <atomic>
 #include <functional>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -27,14 +28,22 @@ struct NetCommand {
     uint16_t player_id;  // 0 for JOIN (not yet assigned)
     uint32_t peer_id;    // ENet peer identifier
 
-    // Payload — use the appropriate field based on type
-    union {
-        proto::JoinMsg join;
-        proto::MoveMsg move;
-    };
+    // Raw payload buffer — avoids union with non-trivial member constructors.
+    // Large enough for the biggest payload (JoinMsg = 32 bytes).
+    static constexpr std::size_t PAYLOAD_SIZE =
+        sizeof(proto::JoinMsg) > sizeof(proto::MoveMsg)
+            ? sizeof(proto::JoinMsg) : sizeof(proto::MoveMsg);
+    uint8_t payload[PAYLOAD_SIZE];
 
-    NetCommand() : type(proto::MsgType::Join), player_id(0), peer_id(0), join() {
+    NetCommand() : type(proto::MsgType::Join), player_id(0), peer_id(0) {
+        std::memset(payload, 0, sizeof(payload));
     }
+
+    // Typed accessors — zero-copy reinterpret
+    proto::JoinMsg& join() { return *reinterpret_cast<proto::JoinMsg*>(payload); }
+    const proto::JoinMsg& join() const { return *reinterpret_cast<const proto::JoinMsg*>(payload); }
+    proto::MoveMsg& move() { return *reinterpret_cast<proto::MoveMsg*>(payload); }
+    const proto::MoveMsg& move() const { return *reinterpret_cast<const proto::MoveMsg*>(payload); }
 };
 
 class NetServer {
