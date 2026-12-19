@@ -2,52 +2,49 @@
 // ============================================================================
 // Lock-Free Single-Producer Single-Consumer (SPSC) Ring Buffer
 // ============================================================================
-// Used in HFT systems for zero-contention message passing between threads.
-// - Cache-line padded head/tail to prevent false sharing
-// - acquire/release memory ordering (not seq_cst) for maximum throughput
-// - Power-of-two size for branchless modulo via bitmask
+// Classic HFT optimizations:
+// - Cache-line padded producer/consumer indices (no false sharing)
+// - Cached shadow indices (tail_cache_ / head_cache_) to avoid cross-core
+//   coherence traffic except when the ring actually appears full or empty
+// - acquire/release memory ordering (never seq_cst)
+// - Power-of-two capacity for branchless bitmask wraparound
+// - Zero-copy try_pop(T& out) overload to avoid std::optional overhead
 // ============================================================================
 
-#include <atomic>
 #include <array>
+#include <atomic>
 #include <cstddef>
-#include <cassert>
 #include <optional>
-#include <new>  // std::hardware_destructive_interference_size
 #include <utility>
+
+#include "core/cpu_hint.h"
 
 namespace maze::core {
 
-// Cache line size — use standard constant if available, else 64
-#ifdef __cpp_lib_hardware_interference_size
-    inline constexpr std::size_t CACHE_LINE_SIZE = std::hardware_destructive_interference_size;
-#else
-    inline constexpr std::size_t CACHE_LINE_SIZE = 64;
-#endif
-
 /// Lock-free SPSC ring buffer.
-/// @tparam T      Element type (must be trivially copyable for best performance)
-/// @tparam N      Capacity (must be power of two)
+/// @tparam T  Element type
+/// @tparam N  Buffer slots (power of two); usable capacity is N - 1.
 template<typename T, std::size_t N>
 class SPSCQueue {
     static_assert((N & (N - 1)) == 0, "SPSCQueue capacity must be a power of two");
-    static_assert(N > 0, "SPSCQueue capacity must be > 0");
+    static_assert(N > 1, "SPSCQueue capacity must be > 1");
 
 public:
-    SPSCQueue() : head_(0), tail_(0) {}
+    SPSCQueue() noexcept = default;
 
-    // Non-copyable, non-movable
     SPSCQueue(const SPSCQueue&) = delete;
     SPSCQueue& operator=(const SPSCQueue&) = delete;
 
-    /// Try to push an element. Returns false if the queue is full.
-    /// ONLY call from the producer thread.
+    /// Try to push an element by copy. Producer thread ONLY.
     bool try_push(const T& item) noexcept {
         const std::size_t head = head_.load(std::memory_order_relaxed);
         const std::size_t next = (head + 1) & MASK;
 
-        if (next == tail_.load(std::memory_order_acquire)) {
-            return false;  // Queue full
+        if (next == tail_cache_) {
+            tail_cache_ = tail_.load(std::memory_order_acquire);
+            if (next == tail_cache_) {
+                return false;  // Full
+            }
         }
 
         buffer_[head] = item;
@@ -55,13 +52,16 @@ public:
         return true;
     }
 
-    /// Try to push (move semantics).
+    /// Try to push an element by move. Producer thread ONLY.
     bool try_push(T&& item) noexcept {
         const std::size_t head = head_.load(std::memory_order_relaxed);
         const std::size_t next = (head + 1) & MASK;
 
-        if (next == tail_.load(std::memory_order_acquire)) {
-            return false;
+        if (next == tail_cache_) {
+            tail_cache_ = tail_.load(std::memory_order_acquire);
+            if (next == tail_cache_) {
+                return false;  // Full
+            }
         }
 
         buffer_[head] = std::move(item);
@@ -69,26 +69,55 @@ public:
         return true;
     }
 
-    /// Try to pop an element. Returns std::nullopt if queue is empty.
-    /// ONLY call from the consumer thread.
-    std::optional<T> try_pop() noexcept {
-        const std::size_t tail = tail_.load(std::memory_order_relaxed);
+    /// Construct in-place (reuses slot storage — no temp copy). Producer ONLY.
+    template<typename... Args>
+    bool try_emplace(Args&&... args) noexcept {
+        const std::size_t head = head_.load(std::memory_order_relaxed);
+        const std::size_t next = (head + 1) & MASK;
 
-        if (tail == head_.load(std::memory_order_acquire)) {
-            return std::nullopt;  // Queue empty
+        if (next == tail_cache_) {
+            tail_cache_ = tail_.load(std::memory_order_acquire);
+            if (next == tail_cache_) {
+                return false;
+            }
         }
 
-        T item = std::move(buffer_[tail]);
+        buffer_[head] = T(std::forward<Args>(args)...);
+        head_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    /// Pop into an existing object (zero-copy fast path). Consumer thread ONLY.
+    bool try_pop(T& out) noexcept {
+        const std::size_t tail = tail_.load(std::memory_order_relaxed);
+
+        if (tail == head_cache_) {
+            head_cache_ = head_.load(std::memory_order_acquire);
+            if (tail == head_cache_) {
+                return false;  // Empty
+            }
+        }
+
+        out = std::move(buffer_[tail]);
         tail_.store((tail + 1) & MASK, std::memory_order_release);
+        return true;
+    }
+
+    /// Pop returning std::optional<T>. Consumer thread ONLY.
+    std::optional<T> try_pop() noexcept {
+        T item;
+        if (!try_pop(item)) {
+            return std::nullopt;
+        }
         return item;
     }
 
-    /// Check if empty (approximate — may be stale).
+    /// Check if empty (approximate — safe from either thread).
     [[nodiscard]] bool empty() const noexcept {
         return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire);
     }
 
-    /// Approximate size (may be stale).
+    /// Approximate element count (may be stale).
     [[nodiscard]] std::size_t size_approx() const noexcept {
         const auto h = head_.load(std::memory_order_acquire);
         const auto t = tail_.load(std::memory_order_acquire);
@@ -100,10 +129,16 @@ public:
 private:
     static constexpr std::size_t MASK = N - 1;
 
-    // Cache-line padded to prevent false sharing between producer and consumer
-    alignas(CACHE_LINE_SIZE) std::atomic<std::size_t> head_;
-    alignas(CACHE_LINE_SIZE) std::atomic<std::size_t> tail_;
-    alignas(CACHE_LINE_SIZE) std::array<T, N> buffer_;
+    // Producer-owned cache line
+    alignas(CACHE_LINE_SIZE) std::atomic<std::size_t> head_{0};
+    std::size_t tail_cache_{0};
+
+    // Consumer-owned cache line
+    alignas(CACHE_LINE_SIZE) std::atomic<std::size_t> tail_{0};
+    std::size_t head_cache_{0};
+
+    // Ring storage on its own cache line
+    alignas(CACHE_LINE_SIZE) std::array<T, N> buffer_{};
 };
 
 } // namespace maze::core

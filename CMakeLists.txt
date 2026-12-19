@@ -120,6 +120,7 @@ add_executable(maze_tests
     tests/test_mpsc_queue.cpp
     tests/test_seqlock.cpp
     tests/test_protocol.cpp
+    tests/test_core_primitives.cpp
 )
 target_link_libraries(maze_tests PRIVATE maze_core GTest::gtest_main)
 target_include_directories(maze_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)

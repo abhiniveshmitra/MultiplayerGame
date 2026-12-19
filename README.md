@@ -1,145 +1,117 @@
-# ⚡ HFT-Grade Multiplayer Maze Game
+# HFT Maze v2 — Low-Latency Multiplayer Terminal Game
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](https://en.cppreference.com/w/cpp/20)
 [![ENet](https://img.shields.io/badge/networking-ENet%20UDP-green)]()
 [![FTXUI](https://img.shields.io/badge/UI-FTXUI%20Terminal-purple)]()
 [![Lock-Free](https://img.shields.io/badge/concurrency-lock--free-red)]()
 
-A multiplayer terminal maze game built with **HFT-style C++** — demonstrating lock-free data structures, zero-copy binary protocols, sub-microsecond latencies, and cross-platform networking.
-
-![Terminal Screenshot](docs/screenshot.png)
+A cross-platform multiplayer terminal maze game built with real HFT-adjacent C++20 patterns: calibrated hardware TSC timing, lock-free inter-thread communication, zero-fragmentation binary packets, single-owner networking, client-side prediction with authoritative reconciliation, and a live telemetry HUD.
 
 ---
 
-## 🏗️ HFT Techniques Demonstrated
+## Architecture
 
-| Technique | File | Description |
-|-----------|------|-------------|
-| **Lock-Free SPSC Queue** | [`spsc_queue.h`](src/core/spsc_queue.h) | Cache-line padded ring buffer with acquire/release ordering |
-| **Lock-Free MPSC Queue** | [`mpsc_queue.h`](src/core/mpsc_queue.h) | Vyukov's algorithm — multiple network threads → single game loop |
-| **SeqLock** | [`seqlock.h`](src/core/seqlock.h) | Writer never blocks; readers retry on torn reads |
-| **Object Pool** | [`object_pool.h`](src/core/object_pool.h) | CAS-based free list — zero heap allocation in hot path |
-| **Zero-Copy Binary Protocol** | [`protocol.h`](src/core/protocol.h) | `#pragma pack` POD structs — deserialization = `reinterpret_cast` |
-| **Cache-Line Padding** | [`aligned_atomic.h`](src/core/aligned_atomic.h) | Prevents false sharing between cores |
-| **rdtsc Clock** | [`clock.h`](src/core/clock.h) | CPU timestamp counter for sub-nanosecond timing |
-| **Core Pinning** | [`server_main.cpp`](src/server/server_main.cpp) | `SetThreadAffinityMask` / `sched_setaffinity` |
-| **Fixed-Timestep + Spin-Wait** | [`game_server.cpp`](src/server/game_server.cpp) | Sleep then spin for deterministic sub-ms tick precision |
-| **Sequence-Based Move Ordering** | [`game_server.cpp`](src/server/game_server.cpp) | Rejects out-of-order moves like HFT order dedup |
+```
+maze_server (zero mutexes, zero hot-loop heap allocs, zero hot-loop stdout flushes)
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  ENet Thread (sole owner of ENetHost* + peer table)                          │
+│    ├─ Inbound packets  ──► SPSCQueue<NetCommand, 4096> ──► Game Loop (64Hz)  │
+│    ├─ Outbound control ◄── SPSCQueue<OutboundCmd, 1024> ◄─ Game Loop         │
+│    └─ Outbound state   ◄── SeqLock<WorldSnapshot>       ◄─ Game Loop         │
+│                            (conflated feed, <= 1,192B MTU packet)            │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+maze_client (zero mutexes, instant local prediction + server reconciliation)
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  ENet Thread (sole owner of ENetHost* / ENetPeer*)                           │
+│    ├─ Inbound snapshots ──► SeqLock<ClientSnapshot>  ──► FTXUI Render Loop   │
+│    ├─ Inbound control   ──► SPSCQueue<ControlEvent>  ──► (instant wakeup)    │
+│    └─ Outbound moves    ◄── SPSCQueue<OutboundMsg>   ◄── Input (WASD/Arrows) │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Core Techniques
+
+| Technique | File | Details |
+|-----------|------|---------|
+| **Calibrated TSC Clock** | [`clock.h`](src/core/clock.h) | RDTSCP (`x86_64`) / `CNTVCT_EL0` (`ARM64`) calibrated against `steady_clock` with ISO C++20 integer fixed-point multiply-shift (falls back automatically if unstable) |
+| **Lock-Free SPSC Queue** | [`spsc_queue.h`](src/core/spsc_queue.h) | Cache-line padded (`64B` x86 / `128B` Apple Silicon), cached shadow indices (`tail_cache_` / `head_cache_`), acquire/release ordering, zero-copy `try_pop(T&)` |
+| **Atomic-Word SeqLock** | [`seqlock.h`](src/core/seqlock.h) | C++20 memory-model-sound (ARM64 & x86 safe) via relaxed `atomic<uint64_t>` words + release/acquire fences and `try_load_if_newer()` |
+| **ABA-Safe Object Pool** | [`object_pool.h`](src/core/object_pool.h) | 64-bit tagged `(index, generation)` Treiber free-list stack |
+| **Lock-Free MPSC Queue** | [`mpsc_queue.h`](src/core/mpsc_queue.h) | Intrusive Vyukov queue with wait-free producer exchange |
+| **Latency Percentile Tracker** | [`latency_stats.h`](src/core/latency_stats.h) | Zero-alloc fixed ring buffer tracking `min`, `mean`, `p50`, `p95`, `p99`, `p99.9`, `max` |
+| **Zero-Fragmentation Protocol v2** | [`protocol.h`](src/core/protocol.h) | Packed binary structs; max 32-player `StateSnap` is `1,192 bytes` (`static_assert <= 1200B` UDP budget). Echoes `last_ack_seq` + `last_client_ts_us` per player for reconciliation & exact RTT |
+| **Single-Owner ENet + Adaptive Poll** | [`net_server.cpp`](src/net/net_server.cpp), [`net_client.cpp`](src/net/net_client.cpp) | Generational `session_id` handles prevent stale packet mix-ups; hybrid spin-then-sleep (`--busy-poll` for full spin) |
+| **Prediction & Reconciliation** | [`game_client.cpp`](src/client/game_client.cpp) | Frame-0 local movement against cached maze; replays unacked moves on authoritative snapshot arrival |
+| **Braided Loop Maze + Bots** | [`maze_generator.cpp`](src/server/maze_generator.cpp), [`game_server.cpp`](src/server/game_server.cpp) | Iterative DFS with dead-end loop braiding, 3 simultaneous treasures (`★ Gold +3`, `◆ Gem +1`), optional `--bots N` AI racers |
 
 ---
 
-## 🚀 Quick Start
+## Measured Benchmarks (Local Windows x64, Release, TSC @ 2.19 GHz)
+
+| Benchmark | p50 | p99 |
+|-----------|-----|-----|
+| `HighResClock::now_ns()` back-to-back | `13 ns` | `17 ns` |
+| `SPSCQueue` single-thread push + pop (zero-copy) | `18 ns` | `31 ns` |
+| `SPSCQueue` cross-thread ping-pong RTT | `189 ns` | `193 ns` |
+| `SeqLock<1188B>` read under continuous writer load | `28 ns` | *(contention-heavy microbench)* |
+| `ObjectPool<8B>` allocate + deallocate | `26 ns` | `27 ns` |
+| `maze_server` tick processing (`64 Hz`, `3 bots`, `21x21`) | `2.09 us` | `9.03 us` (`0` overruns / `320` ticks) |
+
+---
+
+## Build & Run
 
 ### Prerequisites
-
-- **CMake ≥ 3.20**
-- **C++20 compiler** (MSVC 2022, GCC 11+, Clang 14+)
-- All other dependencies are fetched automatically via CMake
+- CMake >= 3.20
+- C++20 compiler (MSVC 2022+, GCC 11+, Clang 14+)
+- Dependencies (`ENet v1.3.17`, `FTXUI v5.0.0`, `GoogleTest v1.14.0`) are fetched automatically via `FetchContent`.
 
 ### Build
-
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 ```
 
-### Run
-
-**Terminal 1 — Start Server:**
+### Play Locally (with AI Bots!)
 ```bash
-./build/Release/maze_server --port 8080 --maze-size 21 --duration 120
-```
+# Terminal 1 — Start server with 3 AI racers
+./build/Release/maze_server --port 8080 --bots 3 --tick-rate 64 --duration 120
 
-**Terminal 2 — Join as Client:**
-```bash
+# Terminal 2 — Join as a player (instant prediction + live RTT HUD)
 ./build/Release/maze_client 127.0.0.1 --port 8080 --name Alice
 ```
+*(On single-config Ninja/Make builds, executables live at `./build/maze_server` and `./build/maze_client`.)*
 
-**Terminal 3 — Another Client:**
-```bash
-./build/Release/maze_client 127.0.0.1 --port 8080 --name Bob
+### Server Flags
+```
+--port <port>        UDP port (default: 8080)
+--tick-rate <hz>     Simulation rate, 10..240 Hz (default: 64)
+--maze-size <n>      Maze width/height, odd 9..41 (default: 21)
+--duration <secs>    Match length in seconds (default: 120)
+--seed <n>           Deterministic maze seed (default: random)
+--bots <n>           Built-in AI racers (default: 0)
+--core <n>           Pin game loop thread to CPU core (Linux/Windows)
+--busy-poll          Dedicated spin-wait on net & game threads
 ```
 
-### Play Over Network
-
-Replace `127.0.0.1` with the server's IP address. Forward port 8080/UDP on the server's firewall.
-
----
-
-## 🎮 Controls
-
+### Controls
 | Key | Action |
 |-----|--------|
-| `W` / `↑` | Move up |
-| `A` / `←` | Move left |
-| `S` / `↓` | Move down |
-| `D` / `→` | Move right |
+| `W` / `A` / `S` / `D` or Arrow keys | Move |
 | `Q` | Quit |
 
 ---
 
-## 🏛️ Architecture
-
-```
-┌─── maze_server ──────────────────────────────────┐
-│  ENet Thread ──→ MPSC Queue ──→ Game Loop (64Hz) │
-│                                    │              │
-│                              SeqLock Snapshot     │
-│                                    │              │
-│  ENet Broadcast ←── FlatBuf Serializer ←──┘      │
-└──────────────────────────────────────────────────┘
-
-┌─── maze_client ──────────────────────────────────┐
-│  ENet Thread ──→ SPSC Queue ──→ FTXUI Renderer   │
-│  Input Thread ──→ atomic<Dir> ──→ ENet Send      │
-└──────────────────────────────────────────────────┘
-```
-
----
-
-## 🧪 Testing
+## Tests & Benchmarks
 
 ```bash
-# Unit tests (SPSC, MPSC, SeqLock, Protocol)
-cmake --build build --target maze_tests --config Release
-./build/Release/maze_tests
-
-# Latency benchmark
-cmake --build build --target latency_bench --config Release
+ctest --test-dir build -C Release --output-on-failure
 ./build/Release/latency_bench
 ```
 
 ---
 
-## 📦 Download Pre-Built Release
-
-Go to [Releases](https://github.com/abhiniveshmitra/MultiplayerGame/releases) and download the package for your platform.
-
----
-
-## 📂 Project Structure
-
-```
-├── CMakeLists.txt          # Build system with FetchContent
-├── src/
-│   ├── core/               # Lock-free data structures & protocol
-│   │   ├── spsc_queue.h    # SPSC ring buffer
-│   │   ├── mpsc_queue.h    # MPSC queue (Vyukov's)
-│   │   ├── seqlock.h       # Sequence lock
-│   │   ├── object_pool.h   # Lock-free object pool
-│   │   ├── aligned_atomic.h# Cache-line padding
-│   │   ├── clock.h         # High-res timing
-│   │   └── protocol.h      # Binary wire protocol
-│   ├── net/                # ENet networking layer
-│   ├── server/             # Game server + maze generator
-│   └── client/             # FTXUI terminal client
-├── tests/                  # Google Test unit tests
-├── bench/                  # Latency benchmarks
-└── .github/workflows/      # CI/CD pipeline
-```
-
----
-
-## 📃 License
+## License
 
 MIT

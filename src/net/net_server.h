@@ -1,104 +1,162 @@
 #pragma once
 // ============================================================================
-// ENet-based Network Server
+// ENet-based Network Server — Single-Owner Thread, Zero Mutexes
 // ============================================================================
-// Wraps ENet host in a dedicated network thread.
-// Receives packets → pushes commands to MPSC queue
-// Broadcasts state snapshots from SeqLock → serializes → sends
+// Architecture (HFT-adjacent):
+//   - Network thread is the SOLE owner of ENetHost* and peer table (no locks,
+//     no ENet thread-safety races)
+//   - Inbound packets  : net thread -> SPSCQueue<NetCommand, 4096> -> game loop
+//   - Outbound control : game loop  -> SPSCQueue<OutboundCmd, 1024> -> net thread
+//   - Outbound state   : game loop  -> SeqLock<WorldSnapshot> -> net thread
+//     (conflated feed: net thread always broadcasts the freshest snapshot and
+//      never stalls the simulation tick)
+//   - Generational session_id prevents stale packets/commands from ever hitting
+//     a newly connected player who reuses the same dense slot
 // ============================================================================
 
-#include <enet/enet.h>
-#include <thread>
+#include <array>
 #include <atomic>
-#include <functional>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <unordered_map>
-#include <optional>
+#include <thread>
 #include <vector>
-#include <mutex>
+
+#include <enet/enet.h>
 
 #include "core/protocol.h"
-#include "core/mpsc_queue.h"
+#include "core/seqlock.h"
+#include "core/spsc_queue.h"
 
 namespace maze::net {
 
-/// Command received from network, to be processed by game loop.
+/// Inbound command pushed from network thread to game loop (trivially copyable).
 struct NetCommand {
-    proto::MsgType type;
-    uint16_t player_id;  // 0 for JOIN (not yet assigned)
-    uint32_t peer_id;    // ENet peer identifier
+    enum class Kind : uint8_t {
+        Join       = 0,
+        Move       = 1,
+        Disconnect = 2,
+    };
 
-    // Raw payload buffer — avoids union with non-trivial member constructors.
-    // Large enough for the biggest payload (JoinMsg = 32 bytes).
     static constexpr std::size_t PAYLOAD_SIZE =
         sizeof(proto::JoinMsg) > sizeof(proto::MoveMsg)
             ? sizeof(proto::JoinMsg) : sizeof(proto::MoveMsg);
-    uint8_t payload[PAYLOAD_SIZE];
 
-    NetCommand() : type(proto::MsgType::Join), player_id(0), peer_id(0) {
-        std::memset(payload, 0, sizeof(payload));
-    }
+    Kind kind = Kind::Join;
+    uint8_t reserved = 0;
+    uint16_t slot = 0;
+    uint32_t session_id = 0;
+    uint8_t payload[PAYLOAD_SIZE]{};
 
-    // Typed accessors — zero-copy reinterpret
-    proto::JoinMsg& join() { return *reinterpret_cast<proto::JoinMsg*>(payload); }
-    const proto::JoinMsg& join() const { return *reinterpret_cast<const proto::JoinMsg*>(payload); }
-    proto::MoveMsg& move() { return *reinterpret_cast<proto::MoveMsg*>(payload); }
-    const proto::MoveMsg& move() const { return *reinterpret_cast<const proto::MoveMsg*>(payload); }
+    proto::JoinMsg& join() noexcept { return *reinterpret_cast<proto::JoinMsg*>(payload); }
+    const proto::JoinMsg& join() const noexcept { return *reinterpret_cast<const proto::JoinMsg*>(payload); }
+    proto::MoveMsg& move() noexcept { return *reinterpret_cast<proto::MoveMsg*>(payload); }
+    const proto::MoveMsg& move() const noexcept { return *reinterpret_cast<const proto::MoveMsg*>(payload); }
+};
+
+/// Conflated world snapshot written by game loop, read by network thread.
+struct WorldSnapshot {
+    proto::StateSnapHeader header{};
+    proto::PlayerState players[proto::MAX_PLAYERS]{};
+};
+
+/// Targeted / reliable command pushed from game loop to network thread.
+struct OutboundCmd {
+    enum class Kind : uint8_t {
+        SendWelcome       = 0,
+        SendKick          = 1,
+        BroadcastGameOver = 2,
+        DisconnectSlot    = 3,
+    };
+
+    Kind kind = Kind::SendKick;
+    uint8_t reserved = 0;
+    uint16_t slot = 0;
+    uint32_t session_id = 0;
+    uint8_t payload[sizeof(proto::KickMsg)]{};
 };
 
 class NetServer {
 public:
-    explicit NetServer(uint16_t port, std::size_t max_clients = 32);
+    static constexpr std::size_t MAX_PEERS = proto::MAX_PLAYERS;
+
+    explicit NetServer(uint16_t port, bool busy_poll = false);
     ~NetServer();
 
     NetServer(const NetServer&) = delete;
     NetServer& operator=(const NetServer&) = delete;
 
-    /// Start the network thread.
+    /// Store immutable maze layout before start() so Welcome packets stay small
+    /// inside the lock-free outbound queue.
+    void set_maze_bytes(const uint8_t* data, std::size_t len);
+
+    /// Start the dedicated network thread.
     void start();
 
-    /// Stop the network thread.
+    /// Request stop, drain final outbound messages (e.g. GameOver), and join.
     void stop();
 
-    /// Pop the next command from the queue (game loop calls this).
-    std::optional<NetCommand> poll_command();
+    /// Zero-copy pop of next inbound command (game loop thread ONLY).
+    bool poll_command(NetCommand& out) noexcept;
 
-    /// Send raw data to a specific peer.
-    void send_to(uint32_t peer_id, const uint8_t* data, std::size_t len, bool reliable);
+    /// Publish latest world snapshot via SeqLock (game loop thread ONLY).
+    void publish_snapshot(const WorldSnapshot& snap) noexcept;
 
-    /// Broadcast raw data to all connected peers.
-    void broadcast(const uint8_t* data, std::size_t len, bool reliable);
+    /// Queue a Welcome packet for a peer slot (game loop thread ONLY).
+    bool send_welcome(uint16_t slot, uint32_t session_id, const proto::WelcomeMsg& msg) noexcept;
 
-    /// Disconnect a peer.
-    void disconnect_peer(uint32_t peer_id);
+    /// Queue a Kick packet + disconnect (game loop thread ONLY).
+    bool send_kick(uint16_t slot, uint32_t session_id, const proto::KickMsg& msg) noexcept;
 
-    /// Get number of connected clients.
-    [[nodiscard]] std::size_t client_count() const;
+    /// Queue a reliable GameOver broadcast (game loop thread ONLY).
+    bool broadcast_game_over(const proto::GameOverMsg& msg) noexcept;
+
+    /// Disconnect a peer slot (game loop thread ONLY).
+    bool disconnect_slot(uint16_t slot, uint32_t session_id) noexcept;
+
+    [[nodiscard]] std::size_t client_count() const noexcept {
+        return client_count_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t packets_in() const noexcept {
+        return packets_in_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t packets_out() const noexcept {
+        return packets_out_.load(std::memory_order_relaxed);
+    }
 
 private:
     void network_loop();
-    void handle_receive(ENetEvent& event);
+    void drain_outbound();
+    void broadcast_latest_snapshot(uint32_t& last_seq, WorldSnapshot& scratch);
     void handle_connect(ENetEvent& event);
+    void handle_receive(ENetEvent& event);
     void handle_disconnect(ENetEvent& event);
+    void handle_event(ENetEvent& event);
+    int allocate_slot() const noexcept;
 
+    // Owned exclusively by the network thread after start()
     ENetHost* host_ = nullptr;
+    std::array<ENetPeer*, MAX_PEERS> peers_{};
+    std::array<uint32_t, MAX_PEERS> sessions_{};
+    std::array<uint8_t, proto::MAX_PACKET_BYTES> send_buffer_{};
+    std::vector<uint8_t> maze_bytes_;  // Immutable once start() is called
+    uint32_t next_session_id_ = 1;
+
+    // Configuration / lifecycle
+    uint16_t port_ = 0;
+    bool busy_poll_ = false;
     std::atomic<bool> running_{false};
     std::thread net_thread_;
-    uint16_t port_;
-    std::size_t max_clients_;
 
-    // MPSC queue: network thread pushes, game loop consumes
-    maze::core::MPSCQueue<NetCommand> command_queue_;
+    // Lock-free inter-thread channels (zero mutexes, zero heap allocations)
+    core::SPSCQueue<NetCommand, 4096> inbound_q_;
+    core::SPSCQueue<OutboundCmd, 1024> outbound_q_;
+    core::SeqLock<WorldSnapshot> snapshot_lock_;
 
-    // Peer tracking (only accessed from network thread, no lock needed for reads)
-    std::unordered_map<uint32_t, ENetPeer*> peers_;
-    std::mutex peers_mutex_;  // Only for send operations from game thread
+    // Telemetry counters
     std::atomic<std::size_t> client_count_{0};
-
-    static uint32_t peer_to_id(ENetPeer* peer) {
-        return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(peer) & 0xFFFFFFFF);
-    }
+    std::atomic<uint64_t> packets_in_{0};
+    std::atomic<uint64_t> packets_out_{0};
 };
 
 } // namespace maze::net

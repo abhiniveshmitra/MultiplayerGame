@@ -1,45 +1,42 @@
 #pragma once
 // ============================================================================
-// Maze Generator — Randomized DFS
+// Maze Generator — Iterative Randomized DFS + Loop Braiding
 // ============================================================================
-// Generates a perfect maze using randomized depth-first search (recursive
-// backtracker). The maze is stored as a compact wall bitmask array.
+// Generates a flat uint8_t cell grid (0 = walkable path, non-zero = wall).
+// After carving a perfect maze via iterative DFS, a configurable fraction of
+// dead ends are braided open to create loops and flanking routes for
+// multiplayer racing.
 // ============================================================================
 
-#include <vector>
 #include <cstdint>
 #include <random>
+#include <vector>
 
 namespace maze::server {
 
-/// Wall bitmask — each cell has 4 bits indicating which walls are present.
 enum Wall : uint8_t {
-    WALL_NORTH = 0x01,
-    WALL_SOUTH = 0x02,
-    WALL_EAST  = 0x04,
-    WALL_WEST  = 0x08,
-    WALL_ALL   = 0x0F
+    WALL_OPEN = 0x00,
+    WALL_ALL  = 0x0F,
 };
 
 class MazeGenerator {
 public:
-    /// Generate a maze of given dimensions.
-    /// Width and height should be odd numbers for proper wall placement.
-    /// Returns wall data as a flat vector of uint8_t (one byte per cell).
-    static std::vector<uint8_t> generate(int width, int height, uint32_t seed = 0);
+    /// Generate a maze grid (even dimensions are rounded up to the next odd).
+    static std::vector<uint8_t> generate(int width, int height,
+                                         uint32_t seed = 0,
+                                         double braid_chance = 0.35);
 
-    /// Check if a position is walkable (no wall blocking movement from src to dst).
-    static bool can_move(const std::vector<uint8_t>& maze, int width,
-                         int from_x, int from_y, int to_x, int to_y);
-
-    /// Get wall bitmask at position.
-    static uint8_t get_walls(const std::vector<uint8_t>& maze, int width, int x, int y);
+    /// Check if target cell is inside bounds and walkable.
+    static bool is_walkable(const std::vector<uint8_t>& maze, int width, int x, int y) noexcept;
 
 private:
     static void carve(std::vector<uint8_t>& maze, std::vector<bool>& visited,
                       int width, int height, int x, int y, std::mt19937& rng);
 
-    static int idx(int x, int y, int width) { return y * width + x; }
+    static void braid_loops(std::vector<uint8_t>& maze, int width, int height,
+                            std::mt19937& rng, double braid_chance);
+
+    static int idx(int x, int y, int width) noexcept { return y * width + x; }
 };
 
 } // namespace maze::server
