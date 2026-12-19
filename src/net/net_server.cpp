@@ -177,7 +177,8 @@ void NetServer::drain_outbound() {
                     sessions_[cmd.slot] != cmd.session_id) {
                     break;
                 }
-                const auto* welcome = reinterpret_cast<const proto::WelcomeMsg*>(cmd.payload);
+                proto::WelcomeMsg welcome{};
+                std::memcpy(&welcome, cmd.payload, sizeof(welcome));
                 const std::size_t total_len =
                     sizeof(proto::MsgHeader) + sizeof(proto::WelcomeMsg) + maze_bytes_.size();
                 PooledBuffer* pbuf = nullptr;
@@ -185,7 +186,7 @@ void NetServer::drain_outbound() {
                 if (!pkt) break;
                 proto::serialize_with_tail(
                     pkt->data, proto::MsgType::Welcome,
-                    welcome, sizeof(proto::WelcomeMsg),
+                    &welcome, sizeof(proto::WelcomeMsg),
                     maze_bytes_.data(), maze_bytes_.size());
                 if (enet_peer_send(peers_[cmd.slot], 0, pkt) == 0) {
                     packets_out_.fetch_add(1, std::memory_order_relaxed);
@@ -200,12 +201,13 @@ void NetServer::drain_outbound() {
                     sessions_[cmd.slot] != cmd.session_id) {
                     break;
                 }
-                const auto* kick = reinterpret_cast<const proto::KickMsg*>(cmd.payload);
+                proto::KickMsg kick{};
+                std::memcpy(&kick, cmd.payload, sizeof(kick));
                 const std::size_t total_len = sizeof(proto::MsgHeader) + sizeof(proto::KickMsg);
                 PooledBuffer* pbuf = nullptr;
                 ENetPacket* pkt = create_pooled_packet(total_len, ENET_PACKET_FLAG_RELIABLE, pbuf);
                 if (pkt) {
-                    proto::serialize(pkt->data, proto::MsgType::Kick, *kick);
+                    proto::serialize(pkt->data, proto::MsgType::Kick, kick);
                     if (enet_peer_send(peers_[cmd.slot], 0, pkt) == 0) {
                         packets_out_.fetch_add(1, std::memory_order_relaxed);
                         sent_any = true;
@@ -217,12 +219,13 @@ void NetServer::drain_outbound() {
                 break;
             }
             case OutboundCmd::Kind::BroadcastGameOver: {
-                const auto* msg = reinterpret_cast<const proto::GameOverMsg*>(cmd.payload);
+                proto::GameOverMsg msg{};
+                std::memcpy(&msg, cmd.payload, sizeof(msg));
                 const std::size_t total_len = sizeof(proto::MsgHeader) + sizeof(proto::GameOverMsg);
                 PooledBuffer* pbuf = nullptr;
                 ENetPacket* pkt = create_pooled_packet(total_len, ENET_PACKET_FLAG_RELIABLE, pbuf);
                 if (pkt) {
-                    proto::serialize(pkt->data, proto::MsgType::GameOver, *msg);
+                    proto::serialize(pkt->data, proto::MsgType::GameOver, msg);
                     enet_host_broadcast(host_, 0, pkt);
                     packets_out_.fetch_add(1, std::memory_order_relaxed);
                     sent_any = true;
@@ -371,21 +374,19 @@ void NetServer::handle_receive(ENetEvent& event) {
 
     switch (header->type) {
         case proto::MsgType::Join: {
-            const auto* join = proto::parse_payload_exact<proto::JoinMsg>(
-                event.packet->data, event.packet->dataLength);
-            if (join) {
+            proto::JoinMsg join{};
+            if (proto::read_payload_exact(event.packet->data, event.packet->dataLength, join)) {
                 cmd.kind = NetCommand::Kind::Join;
-                cmd.join() = *join;
+                std::memcpy(cmd.payload, &join, sizeof(join));
                 valid = true;
             }
             break;
         }
         case proto::MsgType::Move: {
-            const auto* move = proto::parse_payload_exact<proto::MoveMsg>(
-                event.packet->data, event.packet->dataLength);
-            if (move) {
+            proto::MoveMsg move{};
+            if (proto::read_payload_exact(event.packet->data, event.packet->dataLength, move)) {
                 cmd.kind = NetCommand::Kind::Move;
-                cmd.move() = *move;
+                std::memcpy(cmd.payload, &move, sizeof(move));
                 valid = true;
             }
             break;

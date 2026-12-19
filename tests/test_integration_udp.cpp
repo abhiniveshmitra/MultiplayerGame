@@ -68,11 +68,11 @@ TEST(IntegrationUDP, JoinMoveAckEchoAndVersionKick) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline && !got_welcome) {
             if (client.poll_control(evt) && evt.kind == net::ControlEvent::Kind::Welcome) {
-                const auto* w = proto::parse_payload_strict<proto::WelcomeMsg>(evt.data, evt.len);
-                ASSERT_NE(w, nullptr);
-                EXPECT_EQ(w->maze_width, 15u);
-                EXPECT_EQ(w->protocol_version, proto::PROTOCOL_VERSION);
-                my_id = w->player_id;
+                proto::WelcomeMsg w{};
+                ASSERT_TRUE(proto::read_payload_strict(evt.data, evt.len, w));
+                EXPECT_EQ(static_cast<uint16_t>(w.maze_width), 15u);
+                EXPECT_EQ(static_cast<uint8_t>(w.protocol_version), proto::PROTOCOL_VERSION);
+                my_id = w.player_id;
                 got_welcome = true;
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -97,11 +97,13 @@ TEST(IntegrationUDP, JoinMoveAckEchoAndVersionKick) {
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline && !got_ack) {
             if (client.load_latest_snapshot(last_seq, snap)) {
-                EXPECT_EQ(snap.header.player_count, 2u);  // Alice + 1 bot
+                EXPECT_EQ(static_cast<uint16_t>(snap.header.player_count), 2u);  // Alice + 1 bot
                 for (int i = 0; i < snap.header.player_count; ++i) {
-                    if (snap.players[i].id == my_id && snap.players[i].last_ack_seq == 7u) {
-                        EXPECT_EQ(snap.players[i].last_client_ts_us, sent_ts);
-                        EXPECT_STREQ(snap.players[i].name, "Alice");
+                    proto::PlayerState ps{};
+                    std::memcpy(&ps, &snap.players[i], sizeof(ps));
+                    if (ps.id == my_id && ps.last_ack_seq == 7u) {
+                        EXPECT_EQ(static_cast<uint64_t>(ps.last_client_ts_us), sent_ts);
+                        EXPECT_STREQ(ps.name, "Alice");
                         got_ack = true;
                     }
                 }

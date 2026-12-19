@@ -136,7 +136,8 @@ void GameServer::process_commands() {
     while (processed < 256 && network_->poll_command(cmd)) {
         switch (cmd.kind) {
             case net::NetCommand::Kind::Join: {
-                const auto& j = cmd.join();
+                proto::JoinMsg j{};
+                std::memcpy(&j, cmd.payload, sizeof(j));
                 const auto res = sim_.apply_join(
                     cmd.slot, cmd.session_id, j.username, sizeof(j.username), cmd.protocol_version);
                 if (res.accepted) {
@@ -149,7 +150,8 @@ void GameServer::process_commands() {
                 break;
             }
             case net::NetCommand::Kind::Move: {
-                const auto& m = cmd.move();
+                proto::MoveMsg m{};
+                std::memcpy(&m, cmd.payload, sizeof(m));
                 (void)sim_.apply_move(cmd.slot, cmd.session_id, m.direction, m.sequence, m.client_ts_us);
                 break;
             }

@@ -149,11 +149,11 @@ struct WelcomeMsg {
 static_assert(sizeof(WelcomeMsg) == 16, "WelcomeMsg must be exactly 16 bytes");
 
 struct MoveMsg {
-    uint16_t player_id = 0;
+    uint64_t client_ts_us = 0;  // offset 0 (8-byte aligned)
+    uint32_t sequence = 0;      // offset 8 (4-byte aligned)
+    uint16_t player_id = 0;     // offset 12 (2-byte aligned)
     Dir      direction = Dir::None;
     uint8_t  flags = 0;
-    uint32_t sequence = 0;
-    uint64_t client_ts_us = 0;
 
     MoveMsg() noexcept = default;
 };
@@ -168,23 +168,23 @@ struct TreasureState {
 static_assert(sizeof(TreasureState) == 6, "TreasureState must be exactly 6 bytes");
 
 struct PlayerState {
-    uint16_t id = 0;
-    uint16_t x = 0;
-    uint16_t y = 0;
-    uint16_t score = 0;
-    uint32_t last_ack_seq = 0;
-    uint64_t last_client_ts_us = 0;
-    char     name[16] = {};
+    uint64_t last_client_ts_us = 0;  // offset 0 (8-byte aligned)
+    uint32_t last_ack_seq = 0;       // offset 8 (4-byte aligned)
+    uint16_t id = 0;                 // offset 12
+    uint16_t x = 0;                  // offset 14
+    uint16_t y = 0;                  // offset 16
+    uint16_t score = 0;              // offset 18
+    char     name[16] = {};          // offset 20
 };
 static_assert(sizeof(PlayerState) == 36, "PlayerState must be exactly 36 bytes");
 
 struct StateSnapHeader {
-    uint32_t      tick = 0;
-    uint64_t      server_ts_us = 0;
-    uint16_t      server_tick_proc_us = 0;
-    uint16_t      player_count = 0;
-    uint16_t      time_remaining_secs = 0;
-    TreasureState treasures[MAX_TREASURES]{};
+    uint64_t      server_ts_us = 0;         // offset 0 (8-byte aligned)
+    uint32_t      tick = 0;                 // offset 8 (4-byte aligned)
+    uint16_t      server_tick_proc_us = 0;  // offset 12
+    uint16_t      player_count = 0;         // offset 14
+    uint16_t      time_remaining_secs = 0;  // offset 16
+    TreasureState treasures[MAX_TREASURES]{}; // offset 18
 };
 static_assert(sizeof(StateSnapHeader) == 36, "StateSnapHeader must be exactly 36 bytes");
 static_assert(sizeof(MsgHeader) + sizeof(StateSnapHeader) + MAX_PLAYERS * sizeof(PlayerState) <= 1200,
@@ -263,6 +263,28 @@ inline const PayloadT* parse_payload_exact(const uint8_t* data, std::size_t len)
     if (header->payload_len != sizeof(PayloadT)) return nullptr;
     if (len != sizeof(MsgHeader) + sizeof(PayloadT)) return nullptr;
     return reinterpret_cast<const PayloadT*>(data + sizeof(MsgHeader));
+}
+
+/// Safe aligned copy from wire buffer (validates exact header payload_len).
+template<typename PayloadT>
+inline bool read_payload_exact(const uint8_t* data, std::size_t len, PayloadT& out) noexcept {
+    const auto* header = parse_header(data, len);
+    if (!header) return false;
+    if (header->payload_len != sizeof(PayloadT)) return false;
+    if (len != sizeof(MsgHeader) + sizeof(PayloadT)) return false;
+    std::memcpy(static_cast<void*>(&out), data + sizeof(MsgHeader), sizeof(PayloadT));
+    return true;
+}
+
+/// Safe aligned copy for variable-tail messages (validates header payload_len == body length).
+template<typename PayloadT>
+inline bool read_payload_strict(const uint8_t* data, std::size_t len, PayloadT& out) noexcept {
+    const auto* header = parse_header(data, len);
+    if (!header) return false;
+    if (static_cast<std::size_t>(header->payload_len) != len - sizeof(MsgHeader)) return false;
+    if (header->payload_len < sizeof(PayloadT)) return false;
+    std::memcpy(static_cast<void*>(&out), data + sizeof(MsgHeader), sizeof(PayloadT));
+    return true;
 }
 
 template<typename PayloadT>

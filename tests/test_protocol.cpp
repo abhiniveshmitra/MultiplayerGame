@@ -33,11 +33,11 @@ TEST(Protocol, JoinMsgRoundTrip) {
     ASSERT_NE(header, nullptr);
     EXPECT_EQ(header->type, MsgType::Join);
     EXPECT_EQ(header->flags, PROTOCOL_VERSION);
-    EXPECT_EQ(header->payload_len, sizeof(JoinMsg));
+    EXPECT_EQ(static_cast<uint16_t>(header->payload_len), sizeof(JoinMsg));
 
-    const auto* parsed = parse_payload<JoinMsg>(buffer, len);
-    ASSERT_NE(parsed, nullptr);
-    EXPECT_STREQ(parsed->username, "TestPlayer");
+    JoinMsg parsed{};
+    ASSERT_TRUE(read_payload_exact(buffer, len, parsed));
+    EXPECT_STREQ(parsed.username, "TestPlayer");
 }
 
 TEST(Protocol, MoveMsgRoundTrip) {
@@ -51,12 +51,12 @@ TEST(Protocol, MoveMsgRoundTrip) {
     const auto len = serialize(buffer, MsgType::Move, move);
     EXPECT_EQ(len, sizeof(MsgHeader) + sizeof(MoveMsg));
 
-    const auto* parsed = parse_payload<MoveMsg>(buffer, len);
-    ASSERT_NE(parsed, nullptr);
-    EXPECT_EQ(parsed->player_id, 42);
-    EXPECT_EQ(parsed->direction, Dir::Up);
-    EXPECT_EQ(parsed->sequence, 12345u);
-    EXPECT_EQ(parsed->client_ts_us, 9876543210ULL);
+    MoveMsg parsed{};
+    ASSERT_TRUE(read_payload_exact(buffer, len, parsed));
+    EXPECT_EQ(static_cast<uint16_t>(parsed.player_id), 42u);
+    EXPECT_EQ(parsed.direction, Dir::Up);
+    EXPECT_EQ(static_cast<uint32_t>(parsed.sequence), 12345u);
+    EXPECT_EQ(static_cast<uint64_t>(parsed.client_ts_us), 9876543210ULL);
 }
 
 TEST(Protocol, JoinMsgLongNameTruncated) {
@@ -109,20 +109,20 @@ TEST(Protocol, StateSnapV2WithTreasuresAndAckEcho) {
                                          players, sizeof(players));
     EXPECT_EQ(len, sizeof(MsgHeader) + sizeof(StateSnapHeader) + sizeof(players));
 
-    const auto* parsed_snap = parse_payload<StateSnapHeader>(buffer, len);
-    ASSERT_NE(parsed_snap, nullptr);
-    EXPECT_EQ(parsed_snap->tick, 100u);
-    EXPECT_EQ(parsed_snap->server_tick_proc_us, 14u);
-    EXPECT_EQ(parsed_snap->player_count, 2u);
-    EXPECT_EQ(parsed_snap->treasures[0].value, 3u);
-    EXPECT_EQ(parsed_snap->treasures[1].value, 1u);
+    StateSnapHeader parsed_snap{};
+    ASSERT_TRUE(read_payload_strict(buffer, len, parsed_snap));
+    EXPECT_EQ(static_cast<uint32_t>(parsed_snap.tick), 100u);
+    EXPECT_EQ(static_cast<uint16_t>(parsed_snap.server_tick_proc_us), 14u);
+    EXPECT_EQ(static_cast<uint16_t>(parsed_snap.player_count), 2u);
+    EXPECT_EQ(static_cast<uint8_t>(parsed_snap.treasures[0].value), 3u);
+    EXPECT_EQ(static_cast<uint8_t>(parsed_snap.treasures[1].value), 1u);
 
-    const auto* p0 = reinterpret_cast<const PlayerState*>(
-        buffer + sizeof(MsgHeader) + sizeof(StateSnapHeader));
-    EXPECT_EQ(p0->id, 1u);
-    EXPECT_EQ(p0->last_ack_seq, 77u);
-    EXPECT_EQ(p0->last_client_ts_us, 444444ULL);
-    EXPECT_STREQ(p0->name, "Alice");
+    PlayerState p0{};
+    std::memcpy(&p0, buffer + sizeof(MsgHeader) + sizeof(StateSnapHeader), sizeof(p0));
+    EXPECT_EQ(static_cast<uint16_t>(p0.id), 1u);
+    EXPECT_EQ(static_cast<uint32_t>(p0.last_ack_seq), 77u);
+    EXPECT_EQ(static_cast<uint64_t>(p0.last_client_ts_us), 444444ULL);
+    EXPECT_STREQ(p0.name, "Alice");
 }
 
 TEST(Protocol, AllDirections) {

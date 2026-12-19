@@ -41,7 +41,7 @@ struct NetCommand {
     uint8_t protocol_version = 0;  // Forwarded from MsgHeader::flags on Join
     uint16_t slot = 0;
     uint32_t session_id = 0;
-    uint8_t payload[PAYLOAD_SIZE]{};
+    alignas(8) uint8_t payload[PAYLOAD_SIZE]{};
 
     proto::JoinMsg& join() noexcept { return *reinterpret_cast<proto::JoinMsg*>(payload); }
     const proto::JoinMsg& join() const noexcept { return *reinterpret_cast<const proto::JoinMsg*>(payload); }

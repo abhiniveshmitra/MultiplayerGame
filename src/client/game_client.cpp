@@ -167,21 +167,21 @@ void GameClient::process_network() {
 }
 
 void GameClient::handle_welcome(const uint8_t* data, std::size_t len) {
-    const auto* welcome = proto::parse_payload<proto::WelcomeMsg>(data, len);
-    if (!welcome) return;
+    proto::WelcomeMsg welcome{};
+    if (!proto::read_payload_strict(data, len, welcome)) return;
 
-    state_.my_id = welcome->player_id;
-    state_.auth_x = welcome->start_x;
-    state_.auth_y = welcome->start_y;
-    state_.predicted_x = welcome->start_x;
-    state_.predicted_y = welcome->start_y;
-    state_.maze_width = welcome->maze_width;
-    state_.maze_height = welcome->maze_height;
-    state_.time_remaining = welcome->game_duration_secs;
-    state_.server_tick_rate = welcome->server_tick_rate;
+    state_.my_id = welcome.player_id;
+    state_.auth_x = welcome.start_x;
+    state_.auth_y = welcome.start_y;
+    state_.predicted_x = welcome.start_x;
+    state_.predicted_y = welcome.start_y;
+    state_.maze_width = welcome.maze_width;
+    state_.maze_height = welcome.maze_height;
+    state_.time_remaining = welcome.game_duration_secs;
+    state_.server_tick_rate = welcome.server_tick_rate;
 
     const std::size_t maze_offset = sizeof(proto::MsgHeader) + sizeof(proto::WelcomeMsg);
-    const std::size_t maze_size = static_cast<std::size_t>(welcome->maze_width) * welcome->maze_height;
+    const std::size_t maze_size = static_cast<std::size_t>(welcome.maze_width) * welcome.maze_height;
     if (len >= maze_offset + maze_size) {
         state_.maze_data.assign(data + maze_offset, data + maze_offset + maze_size);
         state_.welcomed = true;
@@ -264,19 +264,21 @@ void GameClient::reconcile_prediction(uint16_t auth_x, uint16_t auth_y, uint32_t
 }
 
 void GameClient::handle_game_over(const uint8_t* data, std::size_t len) {
-    const auto* msg = proto::parse_payload<proto::GameOverMsg>(data, len);
-    if (!msg) return;
+    proto::GameOverMsg msg{};
+    if (!proto::read_payload_exact(data, len, msg)) return;
     state_.game_over = true;
-    state_.winner_id = msg->winner_id;
-    state_.winner_score = msg->winner_score;
-    std::memcpy(state_.winner_name, msg->winner_name, sizeof(state_.winner_name));
+    state_.winner_id = msg.winner_id;
+    state_.winner_score = msg.winner_score;
+    std::memcpy(state_.winner_name, msg.winner_name, sizeof(state_.winner_name));
 }
 
 void GameClient::handle_kick(const uint8_t* data, std::size_t len) {
-    const auto* msg = proto::parse_payload<proto::KickMsg>(data, len);
+    proto::KickMsg msg{};
     state_.disconnected = true;
     state_.connected = false;
-    state_.status_message = msg ? std::string("Kicked: ") + msg->reason : "Kicked by server.";
+    state_.status_message = proto::read_payload_exact(data, len, msg)
+        ? std::string("Kicked: ") + msg.reason
+        : "Kicked by server.";
 }
 
 void GameClient::record_trail(int x, int y) {

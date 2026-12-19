@@ -108,10 +108,9 @@ int main(int argc, char* argv[]) {
             auto& b = bots[i];
             while (b.net->poll_control(ctrl)) {
                 if (ctrl.kind == maze::net::ControlEvent::Kind::Welcome) {
-                    const auto* w = maze::proto::parse_payload_strict<maze::proto::WelcomeMsg>(
-                        ctrl.data, ctrl.len);
-                    if (w) {
-                        b.player_id = w->player_id;
+                    maze::proto::WelcomeMsg w{};
+                    if (maze::proto::read_payload_strict(ctrl.data, ctrl.len, w)) {
+                        b.player_id = w.player_id;
                         b.welcomed = true;
                     }
                 }

@@ -200,19 +200,19 @@ void NetClient::handle_receive(ENetEvent& event) {
     if (header) {
         switch (header->type) {
             case proto::MsgType::StateSnap: {
-                const auto* snap = proto::parse_payload_strict<proto::StateSnapHeader>(data, len);
-                if (snap) {
+                proto::StateSnapHeader snap{};
+                if (proto::read_payload_strict(data, len, snap)) {
                     const std::size_t expected =
                         sizeof(proto::StateSnapHeader) +
-                        static_cast<std::size_t>(snap->player_count) * sizeof(proto::PlayerState);
-                    if (snap->player_count <= proto::MAX_PLAYERS && header->payload_len == expected) {
+                        static_cast<std::size_t>(snap.player_count) * sizeof(proto::PlayerState);
+                    if (snap.player_count <= proto::MAX_PLAYERS && header->payload_len == expected) {
                         ClientSnapshot cs{};
-                        cs.header = *snap;
+                        cs.header = snap;
                         const std::size_t offset =
                             sizeof(proto::MsgHeader) + sizeof(proto::StateSnapHeader);
-                        if (snap->player_count > 0) {
+                        if (snap.player_count > 0) {
                             std::memcpy(cs.players, data + offset,
-                                        static_cast<std::size_t>(snap->player_count) *
+                                        static_cast<std::size_t>(snap.player_count) *
                                             sizeof(proto::PlayerState));
                         }
                         snapshot_lock_.store(cs);
