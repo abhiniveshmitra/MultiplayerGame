@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "core/protocol.h"

@@ -1,6 +1,7 @@
 #include "net_client.h"
 #include <iostream>
 #include <cstring>
+#include <stdexcept>
 
 namespace maze::net {
 

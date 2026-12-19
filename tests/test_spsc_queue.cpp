@@ -2,6 +2,7 @@
 #include "core/spsc_queue.h"
 #include <thread>
 #include <vector>
+#include <string>
 #include <numeric>
 
 using maze::core::SPSCQueue;

@@ -14,6 +14,7 @@
 #include <cassert>
 #include <optional>
 #include <new>  // std::hardware_destructive_interference_size
+#include <utility>
 
 namespace maze::core {
 

@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstring>
 #include <algorithm>
+#include <memory>
+#include <optional>
 
 #include "ftxui/component/component.hpp"
 #include "ftxui/component/screen_interactive.hpp"

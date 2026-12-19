@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <array>
+#include <memory>
 #include <mutex>
 
 #include "core/protocol.h"

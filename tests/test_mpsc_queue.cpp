@@ -3,6 +3,7 @@
 #include <thread>
 #include <vector>
 #include <set>
+#include <string>
 #include <atomic>
 
 using maze::core::MPSCQueue;

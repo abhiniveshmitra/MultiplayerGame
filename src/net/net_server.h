@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+#include <optional>
 #include <vector>
 #include <mutex>
 

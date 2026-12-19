@@ -2,6 +2,7 @@
 #include "core/console.h"
 #include <iostream>
 #include <string>
+#include <exception>
 
 void print_usage(const char* prog) {
     std::cout << "Usage: " << prog << " <server_ip> [options]\n"

@@ -9,6 +9,8 @@
 // HFT style: the FASTEST serialization is no serialization at all.
 // ============================================================================
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <array>

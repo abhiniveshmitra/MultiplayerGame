@@ -69,6 +69,11 @@ endfunction()
 # ── Core library (header-only lock-free structures) ────────────────────────
 add_library(maze_core INTERFACE)
 target_include_directories(maze_core INTERFACE ${CMAKE_SOURCE_DIR}/src)
+if(WIN32)
+    # Prevent windows.h (pulled in by enet/win32.h & console.h) from defining
+    # min/max macros that break std::min/std::max on MSVC, and exclude winsock.h.
+    target_compile_definitions(maze_core INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 
 # ── Protocol library ──────────────────────────────────────────────────────
 # We use a lightweight hand-rolled binary protocol (no FlatBuffers codegen needed)
