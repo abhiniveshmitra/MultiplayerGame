@@ -5,18 +5,42 @@
 
 #include "core/clock.h"
 #include "core/cpu_hint.h"
+#include "net/enet_alloc.h"
 
 namespace maze::net {
 
-NetClient::NetClient() {
-    if (enet_initialize() != 0) {
-        throw std::runtime_error("Failed to initialize ENet");
+void ENET_CALLBACK NetClient::release_packet_buffer(ENetPacket* pkt) {
+    if (!pkt || !pkt->userData) return;
+    auto* buf = static_cast<PooledBuffer*>(pkt->userData);
+    auto* self = buf->owner;
+    if (self && self->free_top_ < PKT_POOL_SLOTS) {
+        self->free_stack_[self->free_top_++] = buf->index;
     }
+    pkt->userData = nullptr;
+}
+
+NetClient::NetClient(int socket_buf_kb) {
+    if (!enet_slab_init()) {
+        throw std::runtime_error("Failed to initialize ENet with slab allocator");
+    }
+
+    for (std::size_t i = 0; i < PKT_POOL_SLOTS; ++i) {
+        pkt_pool_[i].owner = this;
+        pkt_pool_[i].index = static_cast<uint32_t>(i);
+        free_stack_[i] = static_cast<uint32_t>(PKT_POOL_SLOTS - 1 - i);
+    }
+    free_top_ = PKT_POOL_SLOTS;
 
     client_ = enet_host_create(nullptr, 1, 2, 0, 0);
     if (!client_) {
         enet_deinitialize();
         throw std::runtime_error("Failed to create ENet client host");
+    }
+
+    if (socket_buf_kb > 0) {
+        const int bytes = socket_buf_kb * 1024;
+        (void)enet_socket_set_option(client_->socket, ENET_SOCKOPT_RCVBUF, bytes);
+        (void)enet_socket_set_option(client_->socket, ENET_SOCKOPT_SNDBUF, bytes);
     }
 }
 
@@ -27,6 +51,25 @@ NetClient::~NetClient() {
         client_ = nullptr;
     }
     enet_deinitialize();
+}
+
+ENetPacket* NetClient::create_pooled_packet(const uint8_t* src, std::size_t len,
+                                            enet_uint32 flags) {
+    if (len <= sizeof(PooledBuffer::data) && free_top_ > 0) {
+        const uint32_t idx = free_stack_[--free_top_];
+        PooledBuffer* buf = &pkt_pool_[idx];
+        std::memcpy(buf->data, src, len);
+        ENetPacket* pkt = enet_packet_create(
+            buf->data, len, flags | ENET_PACKET_FLAG_NO_ALLOCATE);
+        if (!pkt) {
+            free_stack_[free_top_++] = idx;
+            return nullptr;
+        }
+        pkt->userData = buf;
+        pkt->freeCallback = release_packet_buffer;
+        return pkt;
+    }
+    return enet_packet_create(src, len, flags);
 }
 
 void NetClient::set_wakeup_callback(std::function<void()> cb) {
@@ -123,7 +166,7 @@ void NetClient::drain_outbound() {
     OutboundClientMsg msg;
     bool sent_any = false;
     while (outbound_q_.try_pop(msg)) {
-        ENetPacket* pkt = enet_packet_create(
+        ENetPacket* pkt = create_pooled_packet(
             msg.data, msg.len,
             msg.reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
         if (pkt && enet_peer_send(server_peer_, msg.reliable ? 0 : 1, pkt) == 0) {
@@ -141,7 +184,6 @@ void NetClient::drain_outbound() {
 void NetClient::notify_ui() {
     if (!wakeup_cb_) return;
     const uint64_t now = core::HighResClock::now_us();
-    // Avoid flooding the UI event queue faster than ~250 Hz on LAN
     if (now - last_wakeup_us_ >= 4000) {
         last_wakeup_us_ = now;
         wakeup_cb_();
@@ -158,31 +200,32 @@ void NetClient::handle_receive(ENetEvent& event) {
     if (header) {
         switch (header->type) {
             case proto::MsgType::StateSnap: {
-                const auto* snap = proto::parse_payload<proto::StateSnapHeader>(data, len);
+                const auto* snap = proto::parse_payload_strict<proto::StateSnapHeader>(data, len);
                 if (snap) {
-                    ClientSnapshot cs{};
-                    cs.header = *snap;
-                    const std::size_t max_count = std::min<std::size_t>(
-                        snap->player_count, proto::MAX_PLAYERS);
-                    const std::size_t offset =
-                        sizeof(proto::MsgHeader) + sizeof(proto::StateSnapHeader);
-                    std::size_t actual = 0;
-                    for (std::size_t i = 0; i < max_count; ++i) {
-                        const std::size_t p_off = offset + i * sizeof(proto::PlayerState);
-                        if (p_off + sizeof(proto::PlayerState) > len) break;
-                        std::memcpy(&cs.players[actual], data + p_off, sizeof(proto::PlayerState));
-                        ++actual;
+                    const std::size_t expected =
+                        sizeof(proto::StateSnapHeader) +
+                        static_cast<std::size_t>(snap->player_count) * sizeof(proto::PlayerState);
+                    if (snap->player_count <= proto::MAX_PLAYERS && header->payload_len == expected) {
+                        ClientSnapshot cs{};
+                        cs.header = *snap;
+                        const std::size_t offset =
+                            sizeof(proto::MsgHeader) + sizeof(proto::StateSnapHeader);
+                        if (snap->player_count > 0) {
+                            std::memcpy(cs.players, data + offset,
+                                        static_cast<std::size_t>(snap->player_count) *
+                                            sizeof(proto::PlayerState));
+                        }
+                        snapshot_lock_.store(cs);
+                        notify_ui();
                     }
-                    cs.header.player_count = static_cast<uint16_t>(actual);
-                    snapshot_lock_.store(cs);
-                    notify_ui();
                 }
                 break;
             }
             case proto::MsgType::Welcome:
             case proto::MsgType::GameOver:
             case proto::MsgType::Kick: {
-                if (len <= proto::MAX_PACKET_BYTES) {
+                if (len <= proto::MAX_PACKET_BYTES &&
+                    static_cast<std::size_t>(header->payload_len) == len - sizeof(proto::MsgHeader)) {
                     ControlEvent evt{};
                     evt.len = static_cast<uint16_t>(len);
                     std::memcpy(evt.data, data, len);
@@ -215,8 +258,7 @@ void NetClient::receive_loop() {
     constexpr uint64_t HOT_SPIN_WINDOW_US = 500;
 
     while (running_.load(std::memory_order_acquire)) {
-        const bool had_out = !outbound_q_.empty();
-        if (had_out) {
+        if (!outbound_q_.empty()) {
             drain_outbound();
             last_activity_us = core::HighResClock::now_us();
         }

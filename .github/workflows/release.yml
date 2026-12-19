@@ -49,9 +49,36 @@ jobs:
           name: MazeGame-${{ matrix.name }}
           path: build/MazeGame-*
 
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ASan+UBSan
+            cmake_flags: '-DCMAKE_BUILD_TYPE=Debug -DMAZE_ENABLE_ASAN_UBSAN=ON'
+            env_vars: 'ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1'
+          - name: TSan
+            cmake_flags: '-DCMAKE_BUILD_TYPE=RelWithDebInfo -DMAZE_ENABLE_TSAN=ON'
+            env_vars: 'TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1'
+
+    runs-on: ubuntu-latest
+    name: Sanitizer (${{ matrix.name }})
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build ${{ matrix.cmake_flags }}
+
+      - name: Build Tests
+        run: cmake --build build --target maze_tests maze_replay --parallel
+
+      - name: Run Sanitized Tests
+        run: env ${{ matrix.env_vars }} ctest --test-dir build --output-on-failure
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, sanitizers]
     runs-on: ubuntu-latest
     permissions:
       contents: write

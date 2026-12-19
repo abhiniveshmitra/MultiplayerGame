@@ -1,53 +1,19 @@
-# HFT Maze v2 — Low-Latency Multiplayer Terminal Game
+# HFT Maze v3 — Hardened Low-Latency Multiplayer Engine
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](https://en.cppreference.com/w/cpp/20)
 [![ENet](https://img.shields.io/badge/networking-ENet%20UDP-green)]()
 [![FTXUI](https://img.shields.io/badge/UI-FTXUI%20Terminal-purple)]()
-[![Lock-Free](https://img.shields.io/badge/concurrency-lock--free-red)]()
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
-A cross-platform multiplayer terminal maze game built with real HFT-adjacent C++20 patterns: calibrated hardware TSC timing, lock-free inter-thread communication, zero-fragmentation binary packets, single-owner networking, client-side prediction with authoritative reconciliation, and a live telemetry HUD.
+A cross-platform multiplayer terminal maze game built with production-style low-latency C++20: single-owner lock-free networking, slab-backed ENet packet allocation, calibrated hardware TSC timing, deterministic replay verification, security hardening, and continuous ASan/UBSan/TSan testing.
 
----
-
-## Architecture
-
-```
-maze_server (zero mutexes, zero hot-loop heap allocs, zero hot-loop stdout flushes)
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  ENet Thread (sole owner of ENetHost* + peer table)                          │
-│    ├─ Inbound packets  ──► SPSCQueue<NetCommand, 4096> ──► Game Loop (64Hz)  │
-│    ├─ Outbound control ◄── SPSCQueue<OutboundCmd, 1024> ◄─ Game Loop         │
-│    └─ Outbound state   ◄── SeqLock<WorldSnapshot>       ◄─ Game Loop         │
-│                            (conflated feed, <= 1,192B MTU packet)            │
-└──────────────────────────────────────────────────────────────────────────────┘
-
-maze_client (zero mutexes, instant local prediction + server reconciliation)
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  ENet Thread (sole owner of ENetHost* / ENetPeer*)                           │
-│    ├─ Inbound snapshots ──► SeqLock<ClientSnapshot>  ──► FTXUI Render Loop   │
-│    ├─ Inbound control   ──► SPSCQueue<ControlEvent>  ──► (instant wakeup)    │
-│    └─ Outbound moves    ◄── SPSCQueue<OutboundMsg>   ◄── Input (WASD/Arrows) │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Core Techniques
-
-| Technique | File | Details |
-|-----------|------|---------|
-| **Calibrated TSC Clock** | [`clock.h`](src/core/clock.h) | RDTSCP (`x86_64`) / `CNTVCT_EL0` (`ARM64`) calibrated against `steady_clock` with ISO C++20 integer fixed-point multiply-shift (falls back automatically if unstable) |
-| **Lock-Free SPSC Queue** | [`spsc_queue.h`](src/core/spsc_queue.h) | Cache-line padded (`64B` x86 / `128B` Apple Silicon), cached shadow indices (`tail_cache_` / `head_cache_`), acquire/release ordering, zero-copy `try_pop(T&)` |
-| **Atomic-Word SeqLock** | [`seqlock.h`](src/core/seqlock.h) | C++20 memory-model-sound (ARM64 & x86 safe) via relaxed `atomic<uint64_t>` words + release/acquire fences and `try_load_if_newer()` |
-| **ABA-Safe Object Pool** | [`object_pool.h`](src/core/object_pool.h) | 64-bit tagged `(index, generation)` Treiber free-list stack |
-| **Lock-Free MPSC Queue** | [`mpsc_queue.h`](src/core/mpsc_queue.h) | Intrusive Vyukov queue with wait-free producer exchange |
-| **Latency Percentile Tracker** | [`latency_stats.h`](src/core/latency_stats.h) | Zero-alloc fixed ring buffer tracking `min`, `mean`, `p50`, `p95`, `p99`, `p99.9`, `max` |
-| **Zero-Fragmentation Protocol v2** | [`protocol.h`](src/core/protocol.h) | Packed binary structs; max 32-player `StateSnap` is `1,192 bytes` (`static_assert <= 1200B` UDP budget). Echoes `last_ack_seq` + `last_client_ts_us` per player for reconciliation & exact RTT |
-| **Single-Owner ENet + Adaptive Poll** | [`net_server.cpp`](src/net/net_server.cpp), [`net_client.cpp`](src/net/net_client.cpp) | Generational `session_id` handles prevent stale packet mix-ups; hybrid spin-then-sleep (`--busy-poll` for full spin) |
-| **Prediction & Reconciliation** | [`game_client.cpp`](src/client/game_client.cpp) | Frame-0 local movement against cached maze; replays unacked moves on authoritative snapshot arrival |
-| **Braided Loop Maze + Bots** | [`maze_generator.cpp`](src/server/maze_generator.cpp), [`game_server.cpp`](src/server/game_server.cpp) | Iterative DFS with dead-end loop braiding, 3 simultaneous treasures (`★ Gold +3`, `◆ Gem +1`), optional `--bots N` AI racers |
+![Architecture Diagram](docs/architecture.svg)
 
 ---
 
-## Measured Benchmarks (Local Windows x64, Release, TSC @ 2.19 GHz)
+## Measured Performance (Local Windows x64, Release, TSC @ 2.19 GHz)
+
+### Core Primitive Microbenchmarks (`latency_bench`)
 
 | Benchmark | p50 | p99 |
 |-----------|-----|-----|
@@ -56,43 +22,71 @@ maze_client (zero mutexes, instant local prediction + server reconciliation)
 | `SPSCQueue` cross-thread ping-pong RTT | `189 ns` | `193 ns` |
 | `SeqLock<1188B>` read under continuous writer load | `28 ns` | *(contention-heavy microbench)* |
 | `ObjectPool<8B>` allocate + deallocate | `26 ns` | `27 ns` |
-| `maze_server` tick processing (`64 Hz`, `3 bots`, `21x21`) | `2.09 us` | `9.03 us` (`0` overruns / `320` ticks) |
+
+### 32-Client End-to-End UDP Load Test (`maze_server --tick-rate 240 --busy-poll` + `load_gen`)
+
+| Metric | Result |
+|--------|--------|
+| Concurrent real UDP clients | `32` (`15 moves/s/client`, `23,068` snapshots received) |
+| Wire RTT (`HDRHistogram`, `1,436` samples) | `min 1.68 ms` / `p50 2.75 ms` / `p99 7.51 ms` / `max 7.51 ms` |
+| Server tick processing (`1,200` ticks, `0` overruns) | `p50 1.70 us` / `p95 3.52 us` / `p99 10.50 us` / `max 63.69 us` |
+| Server ENet slab hit rate | `100.0%` (`29,051 / 29,053`, `2` startup fallbacks) |
+| Client ENet slab hit rate (32 hosts) | `100.0%` (`73,398 / 73,430`, `32` startup fallbacks) |
+| Deterministic replay (`maze_replay`) | Bit-exact FNV-1a match across `2,368` recorded events (`384` ticks) |
+
+---
+
+## Engineering Highlights
+
+| Area | Files | Details |
+|------|-------|---------|
+| **Single-Owner ENet + Zero-Alloc Packets** | [`enet_alloc.cpp`](src/net/enet_alloc.cpp), [`net_server.cpp`](src/net/net_server.cpp), [`net_client.cpp`](src/net/net_client.cpp) | `std::call_once` slab callbacks (`SegregatedSlabAllocator`) + `ENET_PACKET_FLAG_NO_ALLOCATE` pre-allocated payload pools, generational `session_id` slot handles, tunable `SO_RCVBUF`/`SO_SNDBUF`, hybrid adaptive/busy polling |
+| **Hardened Wire Protocol v2** | [`protocol.h`](src/core/protocol.h) | Little-endian `static_assert`, exact `payload_len` validation, `PROTOCOL_VERSION` enforcement on `Join`, ANSI-escape username sanitization, max `StateSnap` `1,192 B` (`<= 1,200 B` UDP budget) |
+| **Pure Deterministic Simulation** | [`game_sim.h`](src/server/game_sim.h), [`game_sim.cpp`](src/server/game_sim.cpp) | Decoupled `maze_sim` library with zero ENet/thread dependencies, fixed-point integer token-bucket rate limiting (`8` burst, `20/s`), zero-alloc flat-array BFS bots, and rolling FNV-1a state hashing |
+| **Event Journal & Replay Verifier** | [`journal.h`](src/core/journal.h), [`replay_tool.cpp`](src/tools/replay_tool.cpp) | Binary append-only journal (`--record`) verified bit-for-bit by `maze_replay` |
+| **Calibrated TSC Clock** | [`clock.h`](src/core/clock.h) | `RDTSCP` (`x86_64`) / `CNTVCT_EL0` (`ARM64`) calibrated against `steady_clock` with pure ISO C++20 integer multiply-shift scaling |
+| **Lock-Free Primitives & Telemetry** | [`spsc_queue.h`](src/core/spsc_queue.h), [`seqlock.h`](src/core/seqlock.h), [`object_pool.h`](src/core/object_pool.h), [`hdr_histogram.h`](src/core/hdr_histogram.h) | Cached-index SPSC ring buffer, C++20 atomic-word SeqLock (ARM64-safe), 64-bit tagged ABA-safe `ObjectPool`, and zero-eviction 4 KB HDR log-linear histogram |
+| **Client Prediction & HUD** | [`game_client.cpp`](src/client/game_client.cpp) | Frame-0 local prediction, authoritative sequence reconciliation, live color-coded RTT (`last`/`p50`/`p99`), adaptive full-maze/viewport camera, breadcrumb trail, podium & disconnect screens |
+| **Sanitizers, Loopback & Fuzzing** | [`test_integration_udp.cpp`](tests/test_integration_udp.cpp), [`test_game_sim.cpp`](tests/test_game_sim.cpp), [`fuzz_protocol.cpp`](fuzz/fuzz_protocol.cpp), [`release.yml`](.github/workflows/release.yml) | Real ephemeral-port UDP loopback tests, **ASan + UBSan** and **ThreadSanitizer (TSan)** Linux CI jobs, and optional `libFuzzer` harness |
 
 ---
 
 ## Build & Run
 
-### Prerequisites
-- CMake >= 3.20
-- C++20 compiler (MSVC 2022+, GCC 11+, Clang 14+)
-- Dependencies (`ENet v1.3.17`, `FTXUI v5.0.0`, `GoogleTest v1.14.0`) are fetched automatically via `FetchContent`.
-
-### Build
+### Build (CMake Presets or manual)
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --parallel
+# Release
+cmake --preset release
+cmake --build --preset release --parallel
+ctest --preset release
+
+# Sanitizers (Linux/macOS)
+cmake --preset asan-ubsan && cmake --build --preset asan-ubsan --target maze_tests maze_replay && ctest --preset asan-ubsan
+cmake --preset tsan       && cmake --build --preset tsan       --target maze_tests maze_replay && ctest --preset tsan
+
+# Optional libFuzzer harness (requires Clang)
+cmake -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DMAZE_ENABLE_FUZZ=ON
+cmake --build build-fuzz --target fuzz_protocol
+./build-fuzz/fuzz_protocol -max_total_time=60
 ```
 
-### Play Locally (with AI Bots!)
+### Play Locally
 ```bash
-# Terminal 1 — Start server with 3 AI racers
-./build/Release/maze_server --port 8080 --bots 3 --tick-rate 64 --duration 120
+# Terminal 1 — Start server with 3 BFS bots & deterministic recording
+./build/Release/maze_server --port 8080 --bots 3 --tick-rate 64 --duration 120 --record match.mzg
 
 # Terminal 2 — Join as a player (instant prediction + live RTT HUD)
 ./build/Release/maze_client 127.0.0.1 --port 8080 --name Alice
-```
-*(On single-config Ninja/Make builds, executables live at `./build/maze_server` and `./build/maze_client`.)*
 
-### Server Flags
+# Replay & verify the recorded match bit-for-bit
+./build/Release/maze_replay match.mzg
 ```
---port <port>        UDP port (default: 8080)
---tick-rate <hz>     Simulation rate, 10..240 Hz (default: 64)
---maze-size <n>      Maze width/height, odd 9..41 (default: 21)
---duration <secs>    Match length in seconds (default: 120)
---seed <n>           Deterministic maze seed (default: random)
---bots <n>           Built-in AI racers (default: 0)
---core <n>           Pin game loop thread to CPU core (Linux/Windows)
---busy-poll          Dedicated spin-wait on net & game threads
+*(Single-config Ninja/Make builds place executables directly under `./build/`.)*
+
+### Load Testing
+```bash
+./build/Release/maze_server --port 8080 --tick-rate 240 --busy-poll --duration 10
+./build/Release/load_gen --host 127.0.0.1 --port 8080 --clients 32 --duration 5 --rate 15
 ```
 
 ### Controls
@@ -103,15 +97,12 @@ cmake --build build --config Release --parallel
 
 ---
 
-## Tests & Benchmarks
-
-```bash
-ctest --test-dir build -C Release --output-on-failure
-./build/Release/latency_bench
-```
+## OS Tuning Notes
+- **Windows:** `enet_initialize()` requests 1 ms timer resolution (`timeBeginPeriod(1)`); use `--core <n>` and `--busy-poll` for minimal jitter.
+- **Linux:** Raise UDP limits if testing large bursts (`sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`), pin via `--core <n>` or `taskset`, and optionally run under `chrt -f 50`.
 
 ---
 
 ## License
 
-MIT
+[MIT](LICENSE)

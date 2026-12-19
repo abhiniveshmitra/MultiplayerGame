@@ -5,14 +5,32 @@
 
 #include "core/clock.h"
 #include "core/cpu_hint.h"
+#include "net/enet_alloc.h"
 
 namespace maze::net {
 
-NetServer::NetServer(uint16_t port, bool busy_poll)
-    : port_(port), busy_poll_(busy_poll) {
-    if (enet_initialize() != 0) {
-        throw std::runtime_error("Failed to initialize ENet");
+void ENET_CALLBACK NetServer::release_packet_buffer(ENetPacket* pkt) {
+    if (!pkt || !pkt->userData) return;
+    auto* buf = static_cast<PooledBuffer*>(pkt->userData);
+    auto* self = buf->owner;
+    if (self && self->free_top_ < PKT_POOL_SLOTS) {
+        self->free_stack_[self->free_top_++] = buf->index;
     }
+    pkt->userData = nullptr;
+}
+
+NetServer::NetServer(uint16_t port, bool busy_poll, int socket_buf_kb)
+    : port_(port), busy_poll_(busy_poll) {
+    if (!enet_slab_init()) {
+        throw std::runtime_error("Failed to initialize ENet with slab allocator");
+    }
+
+    for (std::size_t i = 0; i < PKT_POOL_SLOTS; ++i) {
+        pkt_pool_[i].owner = this;
+        pkt_pool_[i].index = static_cast<uint32_t>(i);
+        free_stack_[i] = static_cast<uint32_t>(PKT_POOL_SLOTS - 1 - i);
+    }
+    free_top_ = PKT_POOL_SLOTS;
 
     ENetAddress address{};
     address.host = ENET_HOST_ANY;
@@ -24,11 +42,27 @@ NetServer::NetServer(uint16_t port, bool busy_poll)
         throw std::runtime_error("Failed to create ENet host on port " + std::to_string(port));
     }
 
+    // Query actual bound port (supports ephemeral port 0 in tests)
+    ENetAddress bound{};
+    if (enet_socket_get_address(host_->socket, &bound) == 0) {
+        bound_port_ = bound.port;
+    } else {
+        bound_port_ = port;
+    }
+
+    // Tune UDP socket buffers for bursty low-latency traffic
+    if (socket_buf_kb > 0) {
+        const int bytes = socket_buf_kb * 1024;
+        (void)enet_socket_set_option(host_->socket, ENET_SOCKOPT_RCVBUF, bytes);
+        (void)enet_socket_set_option(host_->socket, ENET_SOCKOPT_SNDBUF, bytes);
+    }
+
     peers_.fill(nullptr);
     sessions_.fill(0);
-    std::cout << "[NET] Server bound on UDP port " << port
+    std::cout << "[NET] Server bound on UDP port " << bound_port_
               << " (max peers: " << MAX_PEERS
-              << ", mode: " << (busy_poll_ ? "busy-poll" : "adaptive-poll") << ")\n";
+              << ", mode: " << (busy_poll_ ? "busy-poll" : "adaptive-poll")
+              << ", sockbuf: " << socket_buf_kb << " KB)\n";
 }
 
 NetServer::~NetServer() {
@@ -38,6 +72,30 @@ NetServer::~NetServer() {
         host_ = nullptr;
     }
     enet_deinitialize();
+}
+
+ENetPacket* NetServer::create_pooled_packet(std::size_t len, enet_uint32 flags,
+                                            PooledBuffer*& out_buf) {
+    out_buf = nullptr;
+    if (len > proto::MAX_PACKET_BYTES) return nullptr;
+
+    if (free_top_ > 0) {
+        const uint32_t idx = free_stack_[--free_top_];
+        PooledBuffer* buf = &pkt_pool_[idx];
+        ENetPacket* pkt = enet_packet_create(
+            buf->data, len, flags | ENET_PACKET_FLAG_NO_ALLOCATE);
+        if (!pkt) {
+            free_stack_[free_top_++] = idx;
+            return nullptr;
+        }
+        pkt->userData = buf;
+        pkt->freeCallback = release_packet_buffer;
+        out_buf = buf;
+        return pkt;
+    }
+
+    // Pool temporarily saturated (rare burst): fall back to slab-backed ENet allocation
+    return enet_packet_create(nullptr, len, flags);
 }
 
 void NetServer::set_maze_bytes(const uint8_t* data, std::size_t len) {
@@ -103,9 +161,7 @@ bool NetServer::disconnect_slot(uint16_t slot, uint32_t session_id) noexcept {
 
 int NetServer::allocate_slot() const noexcept {
     for (std::size_t i = 0; i < MAX_PEERS; ++i) {
-        if (peers_[i] == nullptr) {
-            return static_cast<int>(i);
-        }
+        if (peers_[i] == nullptr) return static_cast<int>(i);
     }
     return -1;
 }
@@ -122,20 +178,19 @@ void NetServer::drain_outbound() {
                     break;
                 }
                 const auto* welcome = reinterpret_cast<const proto::WelcomeMsg*>(cmd.payload);
-                if (sizeof(proto::MsgHeader) + sizeof(proto::WelcomeMsg) + maze_bytes_.size() >
-                    send_buffer_.size()) {
-                    break;
-                }
-                const std::size_t len = proto::serialize_with_tail(
-                    send_buffer_.data(), proto::MsgType::Welcome,
+                const std::size_t total_len =
+                    sizeof(proto::MsgHeader) + sizeof(proto::WelcomeMsg) + maze_bytes_.size();
+                PooledBuffer* pbuf = nullptr;
+                ENetPacket* pkt = create_pooled_packet(total_len, ENET_PACKET_FLAG_RELIABLE, pbuf);
+                if (!pkt) break;
+                proto::serialize_with_tail(
+                    pkt->data, proto::MsgType::Welcome,
                     welcome, sizeof(proto::WelcomeMsg),
                     maze_bytes_.data(), maze_bytes_.size());
-                ENetPacket* pkt = enet_packet_create(
-                    send_buffer_.data(), len, ENET_PACKET_FLAG_RELIABLE);
-                if (pkt && enet_peer_send(peers_[cmd.slot], 0, pkt) == 0) {
+                if (enet_peer_send(peers_[cmd.slot], 0, pkt) == 0) {
                     packets_out_.fetch_add(1, std::memory_order_relaxed);
                     sent_any = true;
-                } else if (pkt) {
+                } else {
                     enet_packet_destroy(pkt);
                 }
                 break;
@@ -146,26 +201,28 @@ void NetServer::drain_outbound() {
                     break;
                 }
                 const auto* kick = reinterpret_cast<const proto::KickMsg*>(cmd.payload);
-                const std::size_t len = proto::serialize(
-                    send_buffer_.data(), proto::MsgType::Kick, *kick);
-                ENetPacket* pkt = enet_packet_create(
-                    send_buffer_.data(), len, ENET_PACKET_FLAG_RELIABLE);
-                if (pkt && enet_peer_send(peers_[cmd.slot], 0, pkt) == 0) {
-                    packets_out_.fetch_add(1, std::memory_order_relaxed);
-                    sent_any = true;
-                } else if (pkt) {
-                    enet_packet_destroy(pkt);
+                const std::size_t total_len = sizeof(proto::MsgHeader) + sizeof(proto::KickMsg);
+                PooledBuffer* pbuf = nullptr;
+                ENetPacket* pkt = create_pooled_packet(total_len, ENET_PACKET_FLAG_RELIABLE, pbuf);
+                if (pkt) {
+                    proto::serialize(pkt->data, proto::MsgType::Kick, *kick);
+                    if (enet_peer_send(peers_[cmd.slot], 0, pkt) == 0) {
+                        packets_out_.fetch_add(1, std::memory_order_relaxed);
+                        sent_any = true;
+                    } else {
+                        enet_packet_destroy(pkt);
+                    }
                 }
                 enet_peer_disconnect_later(peers_[cmd.slot], 0);
                 break;
             }
             case OutboundCmd::Kind::BroadcastGameOver: {
                 const auto* msg = reinterpret_cast<const proto::GameOverMsg*>(cmd.payload);
-                const std::size_t len = proto::serialize(
-                    send_buffer_.data(), proto::MsgType::GameOver, *msg);
-                ENetPacket* pkt = enet_packet_create(
-                    send_buffer_.data(), len, ENET_PACKET_FLAG_RELIABLE);
+                const std::size_t total_len = sizeof(proto::MsgHeader) + sizeof(proto::GameOverMsg);
+                PooledBuffer* pbuf = nullptr;
+                ENetPacket* pkt = create_pooled_packet(total_len, ENET_PACKET_FLAG_RELIABLE, pbuf);
                 if (pkt) {
+                    proto::serialize(pkt->data, proto::MsgType::GameOver, *msg);
                     enet_host_broadcast(host_, 0, pkt);
                     packets_out_.fetch_add(1, std::memory_order_relaxed);
                     sent_any = true;
@@ -199,23 +256,21 @@ void NetServer::broadcast_latest_snapshot(uint32_t& last_seq, WorldSnapshot& scr
 
     const std::size_t player_bytes =
         static_cast<std::size_t>(scratch.header.player_count) * sizeof(proto::PlayerState);
-    if (sizeof(proto::MsgHeader) + sizeof(proto::StateSnapHeader) + player_bytes >
-        send_buffer_.size()) {
-        return;
-    }
+    const std::size_t total_len =
+        sizeof(proto::MsgHeader) + sizeof(proto::StateSnapHeader) + player_bytes;
 
-    const std::size_t len = proto::serialize_with_tail(
-        send_buffer_.data(), proto::MsgType::StateSnap,
+    PooledBuffer* pbuf = nullptr;
+    ENetPacket* pkt = create_pooled_packet(total_len, ENET_PACKET_FLAG_UNSEQUENCED, pbuf);
+    if (!pkt) return;
+
+    proto::serialize_with_tail(
+        pkt->data, proto::MsgType::StateSnap,
         &scratch.header, sizeof(proto::StateSnapHeader),
         scratch.players, player_bytes);
 
-    ENetPacket* pkt = enet_packet_create(
-        send_buffer_.data(), len, ENET_PACKET_FLAG_UNSEQUENCED);
-    if (pkt) {
-        enet_host_broadcast(host_, 1, pkt);
-        enet_host_flush(host_);
-        packets_out_.fetch_add(1, std::memory_order_relaxed);
-    }
+    enet_host_broadcast(host_, 1, pkt);
+    enet_host_flush(host_);
+    packets_out_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NetServer::network_loop() {
@@ -231,10 +286,10 @@ void NetServer::network_loop() {
 
         const bool has_clients = (client_count_.load(std::memory_order_relaxed) > 0);
         const uint64_t now_us = core::HighResClock::now_us();
-        const bool spin_hot = busy_poll_ || (has_clients && (now_us - last_activity_us) < HOT_SPIN_WINDOW_US);
+        const bool spin_hot = busy_poll_ ||
+                              (has_clients && (now_us - last_activity_us) < HOT_SPIN_WINDOW_US);
 
-        const enet_uint32 wait_ms = spin_hot ? 0 : 1;
-        int result = enet_host_service(host_, &event, wait_ms);
+        const int result = enet_host_service(host_, &event, spin_hot ? 0 : 1);
         if (result > 0) {
             last_activity_us = core::HighResClock::now_us();
             handle_event(event);
@@ -248,7 +303,7 @@ void NetServer::network_loop() {
 
     // Drain any final reliable messages (e.g. GameOver) and flush before exit.
     drain_outbound();
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 15; ++i) {
         enet_host_flush(host_);
         if (enet_host_service(host_, &event, 5) > 0) {
             if (event.type == ENET_EVENT_TYPE_RECEIVE && event.packet) {
@@ -286,10 +341,7 @@ void NetServer::handle_connect(ENetEvent& event) {
 
     peers_[slot] = event.peer;
     sessions_[slot] = session_id;
-    // Store dense slot index (0..MAX_PEERS-1) in peer user data
     event.peer->data = reinterpret_cast<void*>(static_cast<uintptr_t>(slot));
-
-    // Aggressive timeout tuned for responsive disconnect detection
     enet_peer_timeout(event.peer, 0, 5000, 15000);
     client_count_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -306,6 +358,7 @@ void NetServer::handle_receive(ENetEvent& event) {
 
     const auto* header = proto::parse_header(event.packet->data, event.packet->dataLength);
     if (!header) {
+        malformed_packets_.fetch_add(1, std::memory_order_relaxed);
         enet_packet_destroy(event.packet);
         return;
     }
@@ -313,11 +366,12 @@ void NetServer::handle_receive(ENetEvent& event) {
     NetCommand cmd;
     cmd.slot = slot;
     cmd.session_id = sessions_[slot];
+    cmd.protocol_version = header->flags;
     bool valid = false;
 
     switch (header->type) {
         case proto::MsgType::Join: {
-            const auto* join = proto::parse_payload<proto::JoinMsg>(
+            const auto* join = proto::parse_payload_exact<proto::JoinMsg>(
                 event.packet->data, event.packet->dataLength);
             if (join) {
                 cmd.kind = NetCommand::Kind::Join;
@@ -327,7 +381,7 @@ void NetServer::handle_receive(ENetEvent& event) {
             break;
         }
         case proto::MsgType::Move: {
-            const auto* move = proto::parse_payload<proto::MoveMsg>(
+            const auto* move = proto::parse_payload_exact<proto::MoveMsg>(
                 event.packet->data, event.packet->dataLength);
             if (move) {
                 cmd.kind = NetCommand::Kind::Move;
@@ -342,6 +396,8 @@ void NetServer::handle_receive(ENetEvent& event) {
 
     if (valid) {
         (void)inbound_q_.try_push(cmd);
+    } else {
+        malformed_packets_.fetch_add(1, std::memory_order_relaxed);
     }
 
     enet_packet_destroy(event.packet);
@@ -349,7 +405,7 @@ void NetServer::handle_receive(ENetEvent& event) {
 
 void NetServer::handle_disconnect(ENetEvent& event) {
     if (!event.peer->data && peers_[0] != event.peer) {
-        return;  // Rejected peer that never received a slot
+        return;
     }
 
     const auto slot = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(event.peer->data));

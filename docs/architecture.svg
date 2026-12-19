@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <rect width="920" height="380" rx="12" fill="#0f172a"/>
+  <text x="460" y="34" text-anchor="middle" fill="#e2e8f0" font-size="16" font-weight="bold">HFT Maze v3 — Single-Owner Lock-Free Architecture</text>
+
+  <!-- Server Box -->
+  <rect x="28" y="54" width="440" height="296" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+  <text x="48" y="78" fill="#38bdf8" font-size="13" font-weight="bold">maze_server (zero mutexes, zero hot-path malloc)</text>
+
+  <rect x="48" y="96" width="166" height="178" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="131" y="120" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="bold">ENet Net Thread</text>
+  <text x="131" y="140" text-anchor="middle" fill="#94a3b8" font-size="10">Sole ENetHost* owner</text>
+  <text x="131" y="160" text-anchor="middle" fill="#94a3b8" font-size="10">SlabAllocator callbacks</text>
+  <text x="131" y="178" text-anchor="middle" fill="#94a3b8" font-size="10">NO_ALLOCATE pkt pool</text>
+  <text x="131" y="196" text-anchor="middle" fill="#94a3b8" font-size="10">Strict payload_len check</text>
+  <text x="131" y="214" text-anchor="middle" fill="#94a3b8" font-size="10">Generational session_id</text>
+  <text x="131" y="232" text-anchor="middle" fill="#94a3b8" font-size="10">Adaptive / busy-poll</text>
+  <text x="131" y="254" text-anchor="middle" fill="#38bdf8" font-size="10">SO_RCVBUF / SNDBUF</text>
+
+  <rect x="282" y="96" width="166" height="178" rx="8" fill="#0f172a" stroke="#4ade80" stroke-width="1.5"/>
+  <text x="365" y="120" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="bold">GameSim (64-240 Hz)</text>
+  <text x="365" y="140" text-anchor="middle" fill="#94a3b8" font-size="10">Pure deterministic core</text>
+  <text x="365" y="160" text-anchor="middle" fill="#94a3b8" font-size="10">Token-bucket limiter</text>
+  <text x="365" y="178" text-anchor="middle" fill="#94a3b8" font-size="10">ANSI name sanitizer</text>
+  <text x="365" y="196" text-anchor="middle" fill="#94a3b8" font-size="10">Zero-alloc BFS bots</text>
+  <text x="365" y="214" text-anchor="middle" fill="#94a3b8" font-size="10">FNV-1a state hash</text>
+  <text x="365" y="232" text-anchor="middle" fill="#94a3b8" font-size="10">TSC + HDRHistogram</text>
+  <text x="365" y="254" text-anchor="middle" fill="#4ade80" font-size="10">p50 ~2 us / tick</text>
+
+  <!-- Server internal arrows -->
+  <line x1="214" y1="138" x2="280" y2="138" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="247" y="131" text-anchor="middle" fill="#7dd3fc" font-size="9">SPSC in</text>
+
+  <line x1="282" y1="185" x2="216" y2="185" stroke="#4ade80" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <text x="249" y="178" text-anchor="middle" fill="#86efac" font-size="9">SeqLock</text>
+
+  <line x1="282" y1="232" x2="216" y2="232" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrow-amber)"/>
+  <text x="249" y="225" text-anchor="middle" fill="#fcd34d" font-size="9">SPSC ctrl</text>
+
+  <!-- Event Journal -->
+  <rect x="48" y="292" width="400" height="40" rx="6" fill="#0f172a" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="248" y="316" text-anchor="middle" fill="#fcd34d" font-size="11">Binary Event Journal (--record)  --►  maze_replay (bit-exact FNV-1a verify)</text>
+  <line x1="365" y1="274" x2="365" y2="290" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrow-amber)"/>
+
+  <!-- UDP Wire -->
+  <line x1="468" y1="158" x2="522" y2="158" stroke="#4ade80" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="522" y1="205" x2="468" y2="205" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="495" y="148" text-anchor="middle" fill="#cbd5e1" font-size="9">Snap &lt;=1192B</text>
+  <text x="495" y="222" text-anchor="middle" fill="#cbd5e1" font-size="9">Move 16B</text>
+  <text x="495" y="185" text-anchor="middle" fill="#94a3b8" font-size="9">UDP</text>
+
+  <!-- Client Box -->
+  <rect x="524" y="54" width="368" height="296" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+  <text x="544" y="78" fill="#c084fc" font-size="13" font-weight="bold">maze_client / load_gen (32 clients)</text>
+
+  <rect x="544" y="96" width="144" height="178" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="616" y="120" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="bold">ENet Net Thread</text>
+  <text x="616" y="144" text-anchor="middle" fill="#94a3b8" font-size="10">Sole owner</text>
+  <text x="616" y="164" text-anchor="middle" fill="#94a3b8" font-size="10">SlabAllocator</text>
+  <text x="616" y="184" text-anchor="middle" fill="#94a3b8" font-size="10">NO_ALLOCATE pool</text>
+  <text x="616" y="204" text-anchor="middle" fill="#94a3b8" font-size="10">Hybrid poll</text>
+  <text x="616" y="224" text-anchor="middle" fill="#94a3b8" font-size="10">Instant wakeup</text>
+
+  <rect x="742" y="96" width="132" height="178" rx="8" fill="#0f172a" stroke="#c084fc" stroke-width="1.5"/>
+  <text x="808" y="120" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="bold">FTXUI / Client</text>
+  <text x="808" y="144" text-anchor="middle" fill="#94a3b8" font-size="10">Frame-0 predict</text>
+  <text x="808" y="164" text-anchor="middle" fill="#94a3b8" font-size="10">Seq reconcile</text>
+  <text x="808" y="184" text-anchor="middle" fill="#94a3b8" font-size="10">RTT HDR stats</text>
+  <text x="808" y="204" text-anchor="middle" fill="#94a3b8" font-size="10">Adaptive camera</text>
+  <text x="808" y="224" text-anchor="middle" fill="#94a3b8" font-size="10">Live HUD</text>
+
+  <line x1="688" y1="145" x2="740" y2="145" stroke="#4ade80" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <text x="714" y="138" text-anchor="middle" fill="#86efac" font-size="9">SeqLock</text>
+
+  <line x1="742" y1="210" x2="690" y2="210" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="716" y="203" text-anchor="middle" fill="#7dd3fc" font-size="9">SPSC out</text>
+
+  <!-- CI Verification Bar -->
+  <rect x="544" y="292" width="330" height="40" rx="6" fill="#0f172a" stroke="#4ade80" stroke-width="1.2"/>
+  <text x="709" y="316" text-anchor="middle" fill="#86efac" font-size="10">CI: Win/Linux/macOS Release + ASan/UBSan + TSan</text>
+</svg>
